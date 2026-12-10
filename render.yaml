@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: securecloud-drive
+    runtime: node
+    plan: free
+    buildCommand: npm --prefix backend install --omit=dev && npm --prefix frontend install && npm --prefix frontend run build
+    startCommand: npm --prefix backend start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGO_URI
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: MASTER_ENCRYPTION_KEY
+        sync: false
+      - key: MAX_FILE_SIZE_MB
+        value: "25"
+      - key: DEFAULT_USER_QUOTA_MB
+        value: "500"
+      - key: LOGIN_RATE_LIMIT_MAX
+        value: "5"
+      - key: LOGIN_RATE_LIMIT_WINDOW_MS
+        value: "60000"

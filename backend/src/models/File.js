@@ -1,0 +1,74 @@
+const mongoose = require('mongoose');
+
+const fileSchema = new mongoose.Schema(
+  {
+    name: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 255,
+    },
+    type: {
+      type: String,
+      enum: ['file', 'folder'],
+      required: true,
+    },
+    mimeType: {
+      type: String,
+      default: 'application/octet-stream',
+    },
+    extension: {
+      type: String,
+      default: '',
+    },
+    size: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    owner: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+      index: true,
+    },
+    parentFolder: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'File',
+      default: null,
+      index: true,
+    },
+    // Random UUID filename on disk (never uses user-supplied filename -> prevents path traversal)
+    storageKey: {
+      type: String,
+      default: null,
+    },
+    // AES-256-GCM Envelope Encryption metadata
+    encryption: {
+      algorithm: { type: String, default: 'aes-256-gcm' },
+      iv: { type: String, default: null },          // hex 12-byte IV for file content
+      authTag: { type: String, default: null },     // hex 16-byte GCM auth tag for file content
+      encryptedDek: { type: String, default: null }, // hex DEK wrapped with Master KEK
+      dekIv: { type: String, default: null },       // hex 12-byte IV for DEK wrapping
+      dekAuthTag: { type: String, default: null },  // hex 16-byte GCM auth tag for DEK
+    },
+    sha256: {
+      type: String,
+      default: null,
+    },
+    isTrashed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    trashedAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  { timestamps: true }
+);
+
+fileSchema.index({ owner: 1, parentFolder: 1, isTrashed: 1 });
+
+module.exports = mongoose.model('File', fileSchema);

@@ -1,0 +1,316 @@
+const bcrypt = require('bcryptjs');
+const File = require('../models/File');
+const Share = require('../models/Share');
+const ShareLink = require('../models/ShareLink');
+const User = require('../models/User');
+const { generateSecureToken, readAndDecryptFile } = require('../utils/crypto');
+const { logAudit } = require('../utils/audit');
+
+exports.shareWithUser = async (req, res, next) => {
+  try {
+    const { fileId, email, permission = 'viewer' } = req.body;
+    if (!fileId || typeof email !== 'string') {
+      return res.status(400).json({ error: 'Thiếu thông tin tập tin hoặc email người nhận.' });
+    }
+    if (!['viewer', 'editor'].includes(permission)) {
+      return res.status(400).json({ error: 'Quyền chia sẻ phải là viewer hoặc editor.' });
+    }
+
+    const file = await File.findOne({ _id: fileId, owner: req.user._id, isTrashed: false });
+    if (!file) {
+      return res.status(404).json({ error: 'Không tìm thấy tập tin hoặc bạn không phải chủ sở hữu.' });
+    }
+
+    const targetUser = await User.findOne({ email: email.trim().toLowerCase(), isActive: true });
+    if (!targetUser) {
+      return res.status(404).json({ error: 'Không tìm thấy người dùng với email này.' });
+    }
+    if (targetUser._id.toString() === req.user._id.toString()) {
+      return res.status(400).json({ error: 'Bạn không thể chia sẻ tập tin cho chính mình.' });
+    }
+
+    const share = await Share.findOneAndUpdate(
+      { file: file._id, sharedWith: targetUser._id },
+      { owner: req.user._id, permission },
+      { upsert: true, new: true }
+    ).populate('sharedWith', 'name email');
+
+    await logAudit(req, {
+      action: 'FILE_SHARE_USER',
+      resourceType: 'share',
+      resourceId: file._id,
+      status: 'success',
+      details: `Chia sẻ "${file.name}" cho ${targetUser.email} với quyền ${permission}`,
+    });
+
+    res.status(201).json({ share });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.listFileShares = async (req, res, next) => {
+  try {
+    const file = await File.findOne({ _id: req.params.fileId, owner: req.user._id });
+    if (!file) {
+      return res.status(404).json({ error: 'Không tìm thấy tập tin.' });
+    }
+
+    const [shares, links] = await Promise.all([
+      Share.find({ file: file._id }).populate('sharedWith', 'name email'),
+      ShareLink.find({ file: file._id, isActive: true }).sort({ createdAt: -1 }),
+    ]);
+
+    res.json({
+      shares,
+      links: links.map((l) => ({
+        id: l._id,
+        token: l.token,
+        hasPassword: Boolean(l.passwordHash),
+        expiresAt: l.expiresAt,
+        maxDownloads: l.maxDownloads,
+        downloadCount: l.downloadCount,
+        isActive: l.isActive,
+        createdAt: l.createdAt,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.listSharedWithMe = async (req, res, next) => {
+  try {
+    const shares = await Share.find({ sharedWith: req.user._id })
+      .populate({
+        path: 'file',
+        match: { isTrashed: false },
+      })
+      .populate('owner', 'name email')
+      .sort({ updatedAt: -1 });
+
+    const items = shares
+      .filter((s) => s.file)
+      .map((s) => ({
+        id: s.file._id,
+        name: s.file.name,
+        type: s.file.type,
+        mimeType: s.file.mimeType,
+        extension: s.file.extension,
+        size: s.file.size,
+        encrypted: s.file.type === 'file' ? Boolean(s.file.encryption?.iv) : false,
+        createdAt: s.file.createdAt,
+        updatedAt: s.file.updatedAt,
+        access: s.permission,
+        sharedBy: s.owner ? { name: s.owner.name, email: s.owner.email } : null,
+      }));
+
+    res.json({ files: items });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.revokeShare = async (req, res, next) => {
+  try {
+    const share = await Share.findOneAndDelete({ _id: req.params.shareId, owner: req.user._id });
+    if (!share) {
+      return res.status(404).json({ error: 'Không tìm thấy quyền chia sẻ.' });
+    }
+
+    await logAudit(req, {
+      action: 'FILE_SHARE_REVOKE',
+      resourceType: 'share',
+      resourceId: share.file,
+      status: 'success',
+      details: `Thu hồi quyền chia sẻ ${share._id}`,
+    });
+
+    res.json({ message: 'Đã thu hồi quyền chia sẻ.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.createShareLink = async (req, res, next) => {
+  try {
+    const { fileId, password = '', expiresInHours = null, expiresAt = null, maxDownloads = null } = req.body;
+
+    const file = await File.findOne({ _id: fileId, owner: req.user._id, type: 'file', isTrashed: false });
+    if (!file) {
+      return res.status(404).json({ error: 'Không tìm thấy tập tin để tạo link chia sẻ.' });
+    }
+
+    let computedExpiry = null;
+    if (expiresAt) {
+      computedExpiry = new Date(expiresAt);
+    } else if (expiresInHours !== null && expiresInHours !== '' && Number(expiresInHours) > 0) {
+      computedExpiry = new Date(Date.now() + Number(expiresInHours) * 60 * 60 * 1000);
+    }
+
+    const parsedMaxDownloads =
+      maxDownloads !== null && maxDownloads !== '' && Number(maxDownloads) > 0
+        ? parseInt(maxDownloads, 10)
+        : null;
+
+    const passwordHash =
+      typeof password === 'string' && password.trim().length > 0
+        ? await bcrypt.hash(password.trim(), 10)
+        : null;
+
+    const token = generateSecureToken(24);
+    const link = await ShareLink.create({
+      file: file._id,
+      createdBy: req.user._id,
+      token,
+      passwordHash,
+      expiresAt: computedExpiry,
+      maxDownloads: parsedMaxDownloads,
+    });
+
+    await logAudit(req, {
+      action: 'SHARE_LINK_CREATE',
+      resourceType: 'share_link',
+      resourceId: link._id,
+      status: 'success',
+      details: `Tạo link chia sẻ công khai cho "${file.name}" (password=${Boolean(passwordHash)}, maxDownloads=${parsedMaxDownloads || 'unlimited'})`,
+    });
+
+    res.status(201).json({
+      link: {
+        id: link._id,
+        token: link.token,
+        hasPassword: Boolean(link.passwordHash),
+        expiresAt: link.expiresAt,
+        maxDownloads: link.maxDownloads,
+        downloadCount: link.downloadCount,
+        isActive: link.isActive,
+        createdAt: link.createdAt,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.revokeShareLink = async (req, res, next) => {
+  try {
+    const link = await ShareLink.findOneAndUpdate(
+      { _id: req.params.linkId, createdBy: req.user._id },
+      { isActive: false },
+      { new: true }
+    );
+    if (!link) {
+      return res.status(404).json({ error: 'Không tìm thấy link chia sẻ.' });
+    }
+
+    await logAudit(req, {
+      action: 'SHARE_LINK_REVOKE',
+      resourceType: 'share_link',
+      resourceId: link._id,
+      status: 'success',
+      details: `Thu hồi link chia sẻ ${link.token.slice(0, 8)}...`,
+    });
+
+    res.json({ message: 'Đã thu hồi link chia sẻ công khai.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+function validateShareLinkState(link) {
+  if (!link || !link.isActive || !link.file || link.file.isTrashed) {
+    return { ok: false, status: 404, error: 'Link chia sẻ không tồn tại hoặc đã bị thu hồi.' };
+  }
+  if (link.expiresAt && new Date(link.expiresAt).getTime() <= Date.now()) {
+    return { ok: false, status: 410, error: 'Link chia sẻ đã hết hạn sử dụng.' };
+  }
+  if (link.maxDownloads !== null && link.downloadCount >= link.maxDownloads) {
+    return { ok: false, status: 410, error: 'Link chia sẻ đã đạt giới hạn số lượt tải tối đa.' };
+  }
+  return { ok: true };
+}
+
+exports.getPublicLinkInfo = async (req, res, next) => {
+  try {
+    const link = await ShareLink.findOne({ token: req.params.token })
+      .populate('file', 'name size mimeType extension isTrashed createdAt')
+      .populate('createdBy', 'name');
+
+    const check = validateShareLinkState(link);
+    if (!check.ok) {
+      return res.status(check.status).json({ error: check.error });
+    }
+
+    res.json({
+      fileName: link.file.name,
+      fileSize: link.file.size,
+      mimeType: link.file.mimeType,
+      sharedBy: link.createdBy?.name || 'Người dùng SecureCloud',
+      requiresPassword: Boolean(link.passwordHash),
+      expiresAt: link.expiresAt,
+      maxDownloads: link.maxDownloads,
+      downloadCount: link.downloadCount,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.downloadPublicLink = async (req, res, next) => {
+  try {
+    const link = await ShareLink.findOne({ token: req.params.token }).populate('file');
+
+    const check = validateShareLinkState(link);
+    if (!check.ok) {
+      await logAudit(req, {
+        action: 'SHARE_LINK_REJECTED',
+        resourceType: 'share_link',
+        resourceId: link?._id || null,
+        status: 'blocked',
+        details: check.error,
+      });
+      return res.status(check.status).json({ error: check.error });
+    }
+
+    if (link.passwordHash) {
+      const providedPassword = req.body?.password || req.headers['x-share-password'] || '';
+      if (typeof providedPassword !== 'string' || !providedPassword) {
+        return res.status(401).json({ error: 'Link này yêu cầu mật khẩu để tải xuống.' });
+      }
+      const match = await bcrypt.compare(providedPassword, link.passwordHash);
+      if (!match) {
+        await logAudit(req, {
+          action: 'SHARE_LINK_WRONG_PASSWORD',
+          resourceType: 'share_link',
+          resourceId: link._id,
+          status: 'failure',
+          details: 'Nhập sai mật khẩu khi truy cập link chia sẻ công khai.',
+        });
+        return res.status(401).json({ error: 'Mật khẩu link chia sẻ không chính xác.' });
+      }
+    }
+
+    const plainBuffer = await readAndDecryptFile(link.file.storageKey, link.file.encryption);
+
+    link.downloadCount += 1;
+    await link.save();
+
+    await logAudit(req, {
+      action: 'SHARE_LINK_DOWNLOAD',
+      resourceType: 'share_link',
+      resourceId: link._id,
+      status: 'success',
+      details: `Tải tập tin "${link.file.name}" qua link công khai (lượt ${link.downloadCount}/${link.maxDownloads || '∞'})`,
+    });
+
+    const encodedName = encodeURIComponent(link.file.name);
+    res.setHeader('Content-Type', link.file.mimeType);
+    res.setHeader('Content-Length', plainBuffer.length);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
+    res.send(plainBuffer);
+  } catch (err) {
+    next(err);
+  }
+};
