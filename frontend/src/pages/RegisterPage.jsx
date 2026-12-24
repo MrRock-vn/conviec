@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Cloud, UserPlus } from 'lucide-react';
 import api from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import JigsawCaptcha from '../components/JigsawCaptcha';
 
 export default function RegisterPage() {
   const navigate = useNavigate();
@@ -11,6 +12,8 @@ export default function RegisterPage() {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [captcha, setCaptcha] = useState({ token: '', x: 0 });
+  const [captchaKey, setCaptchaKey] = useState(0);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -19,11 +22,20 @@ export default function RegisterPage() {
     setError('');
     setLoading(true);
     try {
-      const { data } = await api.post('/auth/register', { name, email, password });
+      const { data } = await api.post('/auth/register', {
+        name,
+        email,
+        password,
+        captchaToken: captcha.token,
+        captchaX: captcha.x,
+      });
       loginSuccess(data.accessToken, data.user);
       navigate('/');
     } catch (err) {
       setError(err.response?.data?.error || 'Đăng ký thất bại.');
+      if (err.response?.data?.code === 'CAPTCHA_INVALID') {
+        setCaptchaKey((k) => k + 1);
+      }
     } finally {
       setLoading(false);
     }
@@ -77,6 +89,9 @@ export default function RegisterPage() {
               required
             />
           </div>
+
+          <JigsawCaptcha key={captchaKey} onChange={setCaptcha} />
+
           <button className="btn btn-primary btn-full" type="submit" disabled={loading}>
             <UserPlus size={16} />
             {loading ? 'Đang tạo tài khoản...' : 'Đăng ký'}

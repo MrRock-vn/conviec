@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, ShieldCheck, ShieldOff } from 'lucide-react';
+import { X, ShieldCheck, ShieldOff, Mail } from 'lucide-react';
 import api from '../api/client';
 import { useAuth } from '../context/AuthContext';
 
@@ -12,27 +12,42 @@ export default function TwoFactorModal({ onClose }) {
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const handleSetup = async () => {
+  const handleEnableEmail2FA = async () => {
+    setError('');
+    setMessage('');
+    setLoading(true);
+    try {
+      const { data } = await api.post('/auth/2fa/email/toggle', { enabled: true });
+      setUser(data.user);
+      setMessage(data.message);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Không thể bật 2FA qua Email.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSetupTOTP = async () => {
     setError('');
     setLoading(true);
     try {
       const { data } = await api.post('/auth/2fa/setup');
       setQrData(data);
     } catch (err) {
-      setError(err.response?.data?.error || 'Không thể khởi tạo 2FA.');
+      setError(err.response?.data?.error || 'Không thể khởi tạo 2FA TOTP.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleEnable = async (e) => {
+  const handleEnableTOTP = async (e) => {
     e.preventDefault();
     setError('');
     setLoading(true);
     try {
       const { data } = await api.post('/auth/2fa/enable', { code });
       setUser(data.user);
-      setMessage('Đã kích hoạt xác thực 2FA TOTP thành công!');
+      setMessage(data.message);
       setQrData(null);
       setCode('');
     } catch (err) {
@@ -62,7 +77,7 @@ export default function TwoFactorModal({ onClose }) {
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <span className="modal-title">Bảo mật 2 lớp (2FA TOTP)</span>
+          <span className="modal-title">Bảo mật 2 lớp (2FA Email OTP / TOTP)</span>
           <button className="btn btn-ghost" onClick={onClose}>
             <X size={20} />
           </button>
@@ -75,7 +90,7 @@ export default function TwoFactorModal({ onClose }) {
           <div>
             <div className="alert alert-success">
               <ShieldCheck size={18} />
-              Tài khoản của bạn đang được bảo vệ bởi xác thực 2FA (Google Authenticator / Authy).
+              Tài khoản đang được bảo vệ bởi 2FA ({user.twoFactorMethod === 'totp' ? 'Authenticator TOTP' : 'Email OTP 6 chữ số qua Brevo API'}).
             </div>
             <form onSubmit={handleDisable}>
               <div className="form-group">
@@ -95,14 +110,19 @@ export default function TwoFactorModal({ onClose }) {
           </div>
         ) : (
           <div>
-            <p style={{ fontSize: 14, color: 'var(--text-muted)', marginBottom: 16 }}>
-              Bật xác thực 2 yếu tố (RFC 6238 TOTP) để bảo vệ tài khoản ngay cả khi bị lộ mật khẩu.
+            <p style={{ fontSize: 14, color: 'var(--text-muted)', marginBottom: 14 }}>
+              Chọn phương thức xác thực 2 lớp: gửi mã OTP 6 chữ số qua Email (Brevo HTTPS API) hoặc dùng ứng dụng Authenticator (TOTP).
             </p>
 
             {!qrData ? (
-              <button className="btn btn-primary btn-full" onClick={handleSetup} disabled={loading}>
-                <ShieldCheck size={16} /> Tạo mã QR kích hoạt 2FA
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <button className="btn btn-primary btn-full" onClick={handleEnableEmail2FA} disabled={loading}>
+                  <Mail size={16} /> Bật 2FA bằng Email OTP (Khuyên dùng)
+                </button>
+                <button className="btn btn-secondary btn-full" onClick={handleSetupTOTP} disabled={loading}>
+                  <ShieldCheck size={16} /> Hoặc bật 2FA bằng mã QR (Authenticator)
+                </button>
+              </div>
             ) : (
               <div>
                 <div style={{ textAlign: 'center', marginBottom: 14 }}>
@@ -115,21 +135,21 @@ export default function TwoFactorModal({ onClose }) {
                     Secret thủ công: <code>{qrData.secret}</code>
                   </div>
                 </div>
-                <form onSubmit={handleEnable}>
+                <form onSubmit={handleEnableTOTP}>
                   <div className="form-group">
                     <label className="form-label">Nhập mã 6 chữ số từ ứng dụng Authenticator</label>
                     <input
                       type="text"
                       className="form-input"
-                      placeholder="123456"
                       maxLength={6}
+                      placeholder="123456"
                       value={code}
                       onChange={(e) => setCode(e.target.value)}
                       required
                     />
                   </div>
                   <button className="btn btn-primary btn-full" type="submit" disabled={loading}>
-                    Xác nhận & Bật 2FA
+                    Kích hoạt 2FA TOTP
                   </button>
                 </form>
               </div>

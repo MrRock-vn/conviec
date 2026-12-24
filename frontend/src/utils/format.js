@@ -17,5 +17,11 @@ export function formatDate(iso) {
 }
 
 export function isPreviewable(mimeType = '') {
-  return mimeType.startsWith('image/') || mimeType === 'application/pdf' || mimeType.startsWith('text/');
+  return (
+    mimeType.startsWith('image/') ||
+    mimeType.startsWith('video/') ||
+    mimeType.startsWith('audio/') ||
+    mimeType === 'application/pdf' ||
+    mimeType.startsWith('text/')
+  );
 }

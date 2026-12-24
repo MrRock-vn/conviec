@@ -21,8 +21,8 @@ const shareSchema = new mongoose.Schema(
     },
     permission: {
       type: String,
-      enum: ['viewer', 'editor'],
-      default: 'viewer',
+      enum: ['view', 'download', 'edit', 'viewer', 'editor'],
+      default: 'view',
     },
   },
   { timestamps: true }

@@ -8,7 +8,8 @@ export default function ShareModal({ file, onClose }) {
   const [shares, setShares] = useState([]);
   const [links, setLinks] = useState([]);
   const [email, setEmail] = useState('');
-  const [permission, setPermission] = useState('viewer');
+  const [permission, setPermission] = useState('view');
+  const [approvalReason, setApprovalReason] = useState('');
 
   const [password, setPassword] = useState('');
   const [expiresInHours, setExpiresInHours] = useState('24');
@@ -84,10 +85,26 @@ export default function ShareModal({ file, onClose }) {
   };
 
   const copyLink = (link) => {
-    const url = `${window.location.origin}/share/${link.token}`;
+    const url = `${window.location.origin}/share/${link.token}${link.signedQuery || ''}`;
     navigator.clipboard.writeText(url);
     setCopiedId(link.id);
     setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const handleRequestPublic = async () => {
+    setError('');
+    setMessage('');
+    try {
+      await api.post('/approvals', {
+        type: 'public_file',
+        fileId: file.id,
+        reason: approvalReason || 'Đề nghị công khai lên Thư viện chung',
+      });
+      setApprovalReason('');
+      setMessage('Đã gửi yêu cầu công khai lên Quản trị viên xét duyệt.');
+    } catch (err) {
+      setError(err.response?.data?.error || 'Không thể gửi yêu cầu duyệt.');
+    }
   };
 
   return (
@@ -124,6 +141,20 @@ export default function ShareModal({ file, onClose }) {
 
         {tab === 'users' && (
           <div>
+            {file.type === 'file' && (
+              <div style={{ marginBottom: 14, padding: 10, borderRadius: 8, background: 'var(--bg)', border: '1px solid var(--border)', display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="Lý do công khai lên Thư viện chung..."
+                  value={approvalReason}
+                  onChange={(e) => setApprovalReason(e.target.value)}
+                />
+                <button type="button" className="btn btn-secondary" style={{ whiteSpace: 'nowrap', fontSize: 12 }} onClick={handleRequestPublic}>
+                  Xin duyệt công khai
+                </button>
+              </div>
+            )}
             <form onSubmit={handleShareUser} style={{ display: 'flex', gap: 8, marginBottom: 18 }}>
               <input
                 type="email"
@@ -135,12 +166,13 @@ export default function ShareModal({ file, onClose }) {
               />
               <select
                 className="form-input"
-                style={{ width: 120 }}
+                style={{ width: 150 }}
                 value={permission}
                 onChange={(e) => setPermission(e.target.value)}
               >
-                <option value="viewer">Viewer</option>
-                <option value="editor">Editor</option>
+                <option value="view">View (Chỉ xem)</option>
+                <option value="download">Download (Tải)</option>
+                <option value="edit">Edit (Chỉnh sửa)</option>
               </select>
               <button className="btn btn-primary" type="submit">
                 Chia sẻ

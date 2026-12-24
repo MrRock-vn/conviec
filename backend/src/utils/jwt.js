@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 
@@ -10,6 +11,7 @@ function signAccessToken(user) {
       email: user.email,
       role: user.role,
       type: 'access',
+      jti: crypto.randomUUID(),
     },
     env.jwtAccessSecret,
     { algorithm: JWT_ALGORITHM, expiresIn: env.jwtAccessExpires }

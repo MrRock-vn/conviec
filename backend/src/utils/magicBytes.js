@@ -68,6 +68,30 @@ const ALLOWED_TYPES = {
     mime: 'application/json',
     isText: true,
   },
+  '.mp4': {
+    mime: 'video/mp4',
+    signatures: [],
+    extraCheck: (buf) => buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp',
+  },
+  '.mov': {
+    mime: 'video/quicktime',
+    signatures: [],
+    extraCheck: (buf) =>
+      buf.length >= 8 && ['ftyp', 'moov', 'wide', 'mdat'].includes(buf.subarray(4, 8).toString('ascii')),
+  },
+  '.webm': {
+    mime: 'video/webm',
+    signatures: [[0x1a, 0x45, 0xdf, 0xa3]],
+  },
+  '.mp3': {
+    mime: 'audio/mpeg',
+    signatures: [
+      [0x49, 0x44, 0x33], // ID3
+      [0xff, 0xfb],
+      [0xff, 0xf3],
+      [0xff, 0xf2],
+    ],
+  },
 };
 
 /**
@@ -168,7 +192,7 @@ function validateUploadedFile(originalName, buffer) {
     return { valid: true, extension: ext, mimeType: rule.mime };
   }
 
-  const matched = rule.signatures.some((sig) => matchesSignature(buffer, sig));
+  const matched = rule.signatures.length === 0 ? true : rule.signatures.some((sig) => matchesSignature(buffer, sig));
   const extraOk = rule.extraCheck ? rule.extraCheck(buffer) : true;
   if (!matched || !extraOk) {
     return {

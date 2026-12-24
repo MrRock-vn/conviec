@@ -1,11 +1,17 @@
 const User = require('../models/User');
 const { verifyAccessToken } = require('../utils/jwt');
+const { isTokenRevoked } = require('../utils/tokenBlacklist');
 const { logAudit } = require('../utils/audit');
 
 async function authenticate(req, res, next) {
   try {
     const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    let token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+
+    // Allow ?token= ONLY for HTML5 <video>/<audio> streaming endpoints
+    if (!token && req.method === 'GET' && req.path.endsWith('/stream') && typeof req.query.token === 'string') {
+      token = req.query.token.trim();
+    }
 
     if (!token) {
       return res.status(401).json({ error: 'Thiếu token xác thực (Authorization Bearer).' });
@@ -24,12 +30,23 @@ async function authenticate(req, res, next) {
       return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn.' });
     }
 
+    if (payload.jti && (await isTokenRevoked(payload.jti))) {
+      await logAudit(req, {
+        action: 'JWT_BLACKLISTED',
+        resourceType: 'security',
+        status: 'blocked',
+        details: `Từ chối JWT đã bị thu hồi (jti=${payload.jti}) sau khi logout.`,
+      });
+      return res.status(401).json({ error: 'Phiên đăng nhập đã kết thúc (Token đã bị thu hồi).' });
+    }
+
     const user = await User.findById(payload.sub);
     if (!user || !user.isActive) {
       return res.status(401).json({ error: 'Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.' });
     }
 
     req.user = user;
+    req.tokenPayload = payload;
     next();
   } catch (err) {
     next(err);

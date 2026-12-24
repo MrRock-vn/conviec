@@ -11,12 +11,24 @@ const {
   verifyRefreshToken,
   verifyTemp2FAToken,
 } = require('../utils/jwt');
-const { hashToken, encryptSecret, decryptSecret } = require('../utils/crypto');
+const {
+  hashToken,
+  encryptSecret,
+  decryptSecret,
+  timingSafeEqualStr,
+  generateOtp6,
+  generateSecureToken,
+} = require('../utils/crypto');
+const { revokeToken } = require('../utils/tokenBlacklist');
+const { sendOtpEmail } = require('../utils/mailer');
+const { createCaptchaChallenge, verifyCaptchaChallenge } = require('../utils/captcha');
+const { CSRF_COOKIE_NAME } = require('../middleware/security');
 const { logAudit, getClientIp } = require('../utils/audit');
 
 const REFRESH_COOKIE_NAME = 'sc_refresh_token';
 const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 const ACCOUNT_LOCK_DURATION_MS = 5 * 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;
 
 function isStrongPassword(password) {
   if (typeof password !== 'string') return false;
@@ -35,8 +47,20 @@ function setRefreshCookie(res, token) {
     secure: env.isProd,
     sameSite: 'strict',
     path: '/api/auth',
-    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    maxAge: 7 * 24 * 60 * 60 * 1000,
   });
+}
+
+function setCsrfCookie(res) {
+  const csrfToken = generateSecureToken(24);
+  res.cookie(CSRF_COOKIE_NAME, csrfToken, {
+    httpOnly: false, // Readable by frontend JS for Double-Submit Cookie header
+    secure: env.isProd,
+    sameSite: 'strict',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+  return csrfToken;
 }
 
 function clearRefreshCookie(res) {
@@ -52,7 +76,6 @@ async function issueSession(req, res, user) {
   const accessToken = signAccessToken(user);
   const refreshToken = signRefreshToken(user);
 
-  // Keep up to 5 active sessions per user
   const tokenHash = hashToken(refreshToken);
   user.refreshTokens = [
     ...user.refreshTokens.slice(-4),
@@ -65,15 +88,48 @@ async function issueSession(req, res, user) {
   await user.save();
 
   setRefreshCookie(res, refreshToken);
-  return { accessToken, user: user.toSafeJSON() };
+  const csrfToken = setCsrfCookie(res);
+  return { accessToken, csrfToken, user: user.toSafeJSON() };
 }
+
+exports.getCsrfToken = (req, res) => {
+  const csrfToken = setCsrfCookie(res);
+  res.json({ csrfToken });
+};
+
+exports.getCaptchaChallenge = (req, res) => {
+  const challenge = createCaptchaChallenge();
+  res.json(challenge);
+};
+
+exports.verifyCaptcha = (req, res) => {
+  const { token, x } = req.body || {};
+  const result = verifyCaptchaChallenge(token, x, { consume: false });
+  if (!result.valid) {
+    return res.status(400).json({ valid: false, error: result.reason });
+  }
+  res.json({ valid: true });
+};
 
 exports.register = async (req, res, next) => {
   try {
-    const { name, email, password } = req.body;
+    const { name, email, password, captchaToken, captchaX } = req.body;
 
     if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({ error: 'Dữ liệu đăng ký không hợp lệ.' });
+    }
+
+    // Verify Jigsaw Slider Captcha (HMAC-SHA256)
+    const captchaCheck = verifyCaptchaChallenge(captchaToken, captchaX, { consume: true });
+    if (!captchaCheck.valid) {
+      await logAudit(req, {
+        userEmail: email,
+        action: 'CAPTCHA_FAILED',
+        resourceType: 'captcha',
+        status: 'blocked',
+        details: `Đăng ký bị chặn do Captcha: ${captchaCheck.reason}`,
+      });
+      return res.status(400).json({ error: captchaCheck.reason, code: 'CAPTCHA_INVALID' });
     }
 
     const cleanName = name.trim();
@@ -111,7 +167,7 @@ exports.register = async (req, res, next) => {
       resourceType: 'auth',
       resourceId: user._id,
       status: 'success',
-      details: `Đăng ký tài khoản mới: ${user.email}`,
+      details: `Đăng ký tài khoản mới (đã vượt qua Jigsaw Captcha): ${user.email}`,
     });
 
     res.status(201).json(session);
@@ -190,11 +246,49 @@ exports.login = async (req, res, next) => {
       user.lockUntil = null;
     }
 
-    // If 2FA is enabled, return temporary token for TOTP verification
+    // 2FA Step: Email OTP (Brevo HTTP API) or TOTP Authenticator
     if (user.twoFactorEnabled) {
+      const method = user.twoFactorMethod || (user.twoFactorSecret ? 'totp' : 'email');
       const tempToken = signTemp2FAToken(user);
+
+      if (method === 'email') {
+        const otp = generateOtp6();
+        user.emailOtpHash = hashToken(otp);
+        user.emailOtpExpiresAt = new Date(Date.now() + 5 * 60 * 1000);
+        user.emailOtpAttempts = 0;
+        await user.save();
+
+        const mailRes = await sendOtpEmail({
+          toEmail: user.email,
+          toName: user.name,
+          subject: '[SecureCloud Drive] Mã OTP đăng nhập 2FA',
+          otp,
+          purpose: 'Đăng nhập 2FA qua Email',
+        });
+
+        await logAudit(req, {
+          user,
+          action: 'TWO_FACTOR_OTP_SENT',
+          resourceType: 'auth',
+          status: 'success',
+          details: `Đã gửi mã OTP 6 chữ số (provider=${mailRes.provider}).`,
+        });
+
+        return res.json({
+          requires2FA: true,
+          method: 'email',
+          tempToken,
+          demoMode: mailRes.demoMode,
+          ...(mailRes.demoMode ? { demoOtp: otp } : {}),
+          message: mailRes.demoMode
+            ? 'Chế độ Demo (chưa gắn BREVO_API_KEY): dùng mã OTP hiển thị để hoàn tất đăng nhập.'
+            : 'Đã gửi mã OTP 6 chữ số tới email của bạn (hết hạn sau 5 phút).',
+        });
+      }
+
       return res.json({
         requires2FA: true,
+        method: 'totp',
         tempToken,
         message: 'Vui lòng nhập mã xác thực 2FA (6 chữ số) từ ứng dụng Authenticator.',
       });
@@ -231,21 +325,61 @@ exports.verify2FA = async (req, res, next) => {
     }
 
     const user = await User.findById(payload.sub);
-    if (!user || !user.twoFactorEnabled || !user.twoFactorSecret) {
+    if (!user || !user.twoFactorEnabled) {
       return res.status(401).json({ error: 'Không thể xác thực 2FA cho tài khoản này.' });
     }
 
-    const secret = decryptSecret(user.twoFactorSecret);
-    const isValid = authenticator.check(code.trim(), secret);
-    if (!isValid) {
-      await logAudit(req, {
-        user,
-        action: 'TWO_FACTOR_FAILED',
-        resourceType: 'auth',
-        status: 'failure',
-        details: 'Nhập sai mã 2FA TOTP khi đăng nhập.',
-      });
-      return res.status(401).json({ error: 'Mã xác thực 2FA không chính xác.' });
+    const method = user.twoFactorMethod || (user.twoFactorSecret ? 'totp' : 'email');
+    const cleanCode = code.trim();
+
+    if (method === 'email') {
+      if (!user.emailOtpHash || !user.emailOtpExpiresAt || user.emailOtpExpiresAt.getTime() < Date.now()) {
+        user.emailOtpHash = null;
+        user.emailOtpExpiresAt = null;
+        await user.save();
+        return res.status(401).json({ error: 'Mã OTP Email đã hết hạn. Vui lòng đăng nhập lại để nhận mã mới.' });
+      }
+
+      if ((user.emailOtpAttempts || 0) >= MAX_OTP_ATTEMPTS) {
+        user.emailOtpHash = null;
+        user.emailOtpExpiresAt = null;
+        await user.save();
+        return res.status(429).json({ error: 'Bạn đã nhập sai OTP quá 5 lần. Mã đã bị hủy.' });
+      }
+
+      const providedHash = hashToken(cleanCode);
+      const isValid = timingSafeEqualStr(providedHash, user.emailOtpHash);
+      if (!isValid) {
+        user.emailOtpAttempts = (user.emailOtpAttempts || 0) + 1;
+        await user.save();
+        await logAudit(req, {
+          user,
+          action: 'TWO_FACTOR_FAILED',
+          resourceType: 'auth',
+          status: 'failure',
+          details: `Nhập sai mã OTP Email (lần ${user.emailOtpAttempts}/${MAX_OTP_ATTEMPTS}).`,
+        });
+        return res.status(401).json({
+          error: `Mã OTP không chính xác (còn ${Math.max(0, MAX_OTP_ATTEMPTS - user.emailOtpAttempts)} lần thử).`,
+        });
+      }
+
+      // Single-use: clear OTP immediately
+      user.emailOtpHash = null;
+      user.emailOtpExpiresAt = null;
+      user.emailOtpAttempts = 0;
+    } else {
+      const secret = decryptSecret(user.twoFactorSecret);
+      if (!secret || !authenticator.check(cleanCode, secret)) {
+        await logAudit(req, {
+          user,
+          action: 'TWO_FACTOR_FAILED',
+          resourceType: 'auth',
+          status: 'failure',
+          details: 'Nhập sai mã 2FA TOTP khi đăng nhập.',
+        });
+        return res.status(401).json({ error: 'Mã xác thực 2FA không chính xác.' });
+      }
     }
 
     const session = await issueSession(req, res, user);
@@ -255,10 +389,151 @@ exports.verify2FA = async (req, res, next) => {
       resourceType: 'auth',
       resourceId: user._id,
       status: 'success',
-      details: 'Đăng nhập thành công với xác thực 2 lớp (2FA TOTP).',
+      details: `Đăng nhập thành công với xác thực 2 lớp (2FA ${method.toUpperCase()}).`,
     });
 
     res.json(session);
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.toggleEmail2FA = async (req, res, next) => {
+  try {
+    const { enabled, password } = req.body;
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'Thiếu trạng thái bật/tắt 2FA.' });
+    }
+    if (!enabled) {
+      if (typeof password !== 'string') {
+        return res.status(400).json({ error: 'Vui lòng nhập mật khẩu để tắt 2FA.' });
+      }
+      const ok = await bcrypt.compare(password, req.user.passwordHash);
+      if (!ok) {
+        return res.status(401).json({ error: 'Mật khẩu không chính xác.' });
+      }
+    }
+
+    req.user.twoFactorEnabled = enabled;
+    req.user.twoFactorMethod = 'email';
+    if (!enabled) {
+      req.user.emailOtpHash = null;
+      req.user.emailOtpExpiresAt = null;
+      req.user.emailOtpAttempts = 0;
+    }
+    await req.user.save();
+
+    await logAudit(req, {
+      user: req.user,
+      action: enabled ? 'TWO_FACTOR_ENABLED' : 'TWO_FACTOR_DISABLED',
+      resourceType: 'auth',
+      status: 'success',
+      details: enabled ? 'Kích hoạt 2FA Email OTP.' : 'Tắt 2FA Email OTP.',
+    });
+
+    res.json({
+      message: enabled ? 'Đã bật xác thực 2FA qua Email OTP.' : 'Đã tắt xác thực 2FA.',
+      user: req.user.toSafeJSON(),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.forgotPassword = async (req, res, next) => {
+  try {
+    const { email } = req.body;
+    if (typeof email !== 'string' || !email.trim()) {
+      return res.status(400).json({ error: 'Vui lòng nhập địa chỉ email.' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const user = await User.findOne({ email: cleanEmail, isActive: true });
+    if (!user) {
+      // Avoid user enumeration
+      return res.json({
+        message: 'Nếu email tồn tại trong hệ thống, mã OTP khôi phục mật khẩu đã được gửi.',
+      });
+    }
+
+    const otp = generateOtp6();
+    user.resetOtpHash = hashToken(otp);
+    user.resetOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    user.resetOtpAttempts = 0;
+    await user.save();
+
+    const mailRes = await sendOtpEmail({
+      toEmail: user.email,
+      toName: user.name,
+      subject: '[SecureCloud Drive] Mã OTP đặt lại mật khẩu',
+      otp,
+      purpose: 'Khôi phục mật khẩu',
+    });
+
+    await logAudit(req, {
+      user,
+      action: 'PASSWORD_RESET_REQUESTED',
+      resourceType: 'auth',
+      status: 'success',
+      details: `Yêu cầu đặt lại mật khẩu (provider=${mailRes.provider}).`,
+    });
+
+    res.json({
+      message: mailRes.demoMode
+        ? 'Chế độ Demo: dùng mã OTP bên dưới để đặt lại mật khẩu (hết hạn sau 10 phút).'
+        : 'Mã OTP đặt lại mật khẩu đã được gửi tới email của bạn (hết hạn sau 10 phút).',
+      demoMode: mailRes.demoMode,
+      ...(mailRes.demoMode ? { demoOtp: otp } : {}),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.resetPassword = async (req, res, next) => {
+  try {
+    const { email, otp, newPassword } = req.body;
+    if (typeof email !== 'string' || typeof otp !== 'string' || typeof newPassword !== 'string') {
+      return res.status(400).json({ error: 'Thiếu email, mã OTP hoặc mật khẩu mới.' });
+    }
+    if (newPassword.length < 8) {
+      return res.status(400).json({ error: 'Mật khẩu mới phải có ít nhất 8 ký tự.' });
+    }
+
+    const user = await User.findOne({ email: email.trim().toLowerCase(), isActive: true });
+    if (!user || !user.resetOtpHash || !user.resetOtpExpiresAt || user.resetOtpExpiresAt.getTime() < Date.now()) {
+      return res.status(400).json({ error: 'Mã OTP khôi phục không hợp lệ hoặc đã hết hạn.' });
+    }
+
+    if ((user.resetOtpAttempts || 0) >= MAX_OTP_ATTEMPTS) {
+      user.resetOtpHash = null;
+      user.resetOtpExpiresAt = null;
+      await user.save();
+      return res.status(429).json({ error: 'Đã nhập sai OTP quá 5 lần. Vui lòng yêu cầu mã mới.' });
+    }
+
+    if (!timingSafeEqualStr(hashToken(otp.trim()), user.resetOtpHash)) {
+      user.resetOtpAttempts = (user.resetOtpAttempts || 0) + 1;
+      await user.save();
+      return res.status(400).json({ error: 'Mã OTP không chính xác.' });
+    }
+
+    user.passwordHash = await bcrypt.hash(newPassword, 12);
+    user.resetOtpHash = null;
+    user.resetOtpExpiresAt = null;
+    user.resetOtpAttempts = 0;
+    user.refreshTokens = [];
+    await user.save();
+
+    await logAudit(req, {
+      user,
+      action: 'PASSWORD_RESET_SUCCESS',
+      resourceType: 'auth',
+      status: 'success',
+      details: 'Đặt lại mật khẩu thành công qua Email OTP.',
+    });
+
+    res.json({ message: 'Đặt lại mật khẩu thành công. Bạn có thể đăng nhập bằng mật khẩu mới.' });
   } catch (err) {
     next(err);
   }
@@ -308,7 +583,6 @@ exports.refresh = async (req, res, next) => {
       return res.status(401).json({ error: 'Refresh token đã bị thu hồi.' });
     }
 
-    // Refresh token rotation
     user.refreshTokens = user.refreshTokens.filter((t) => t.tokenHash !== tokenHash);
     const session = await issueSession(req, res, user);
     res.json(session);
@@ -320,6 +594,25 @@ exports.refresh = async (req, res, next) => {
 exports.logout = async (req, res, next) => {
   try {
     let targetUser = req.user || null;
+
+    // 1. Revoke access JWT via jti blacklist (OWASP #3)
+    const authHeader = req.headers.authorization || '';
+    const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    if (accessToken) {
+      try {
+        const payload = verifyAccessToken(accessToken);
+        if (payload.jti) {
+          await revokeToken(payload.jti, payload.exp);
+        }
+        if (!targetUser) {
+          targetUser = await User.findById(payload.sub);
+        }
+      } catch {
+        // Ignore already expired/invalid token
+      }
+    }
+
+    // 2. Revoke refresh cookie token
     const token = req.cookies?.[REFRESH_COOKIE_NAME];
 
     if (token) {
@@ -355,7 +648,15 @@ exports.logout = async (req, res, next) => {
         resourceType: 'auth',
         resourceId: targetUser._id,
         status: 'success',
-        details: 'Đăng xuất và thu hồi refresh token.',
+        details: 'Đăng xuất, thu hồi refresh token và đưa JWT (jti) vào Blacklist.',
+      });
+    } else {
+      await logAudit(req, {
+        user: null,
+        action: 'USER_LOGOUT',
+        resourceType: 'auth',
+        status: 'success',
+        details: 'Đăng xuất, thu hồi refresh token và đưa JWT (jti) vào Blacklist.',
       });
     }
 
@@ -378,11 +679,7 @@ exports.setup2FA = async (req, res, next) => {
     req.user.twoFactorTempSecret = encryptSecret(secret);
     await req.user.save();
 
-    res.json({
-      secret,
-      otpauthUrl,
-      qrCodeDataUrl,
-    });
+    res.json({ secret, otpauthUrl, qrCodeDataUrl });
   } catch (err) {
     next(err);
   }
@@ -411,6 +708,7 @@ exports.enable2FA = async (req, res, next) => {
     req.user.twoFactorSecret = encryptSecret(tempSecret);
     req.user.twoFactorTempSecret = null;
     req.user.twoFactorEnabled = true;
+    req.user.twoFactorMethod = 'totp';
     await req.user.save();
 
     await logAudit(req, {
@@ -421,7 +719,7 @@ exports.enable2FA = async (req, res, next) => {
       details: 'Người dùng đã kích hoạt xác thực 2FA TOTP.',
     });
 
-    res.json({ message: 'Đã bật xác thực 2FA thành công.', user: req.user.toSafeJSON() });
+    res.json({ message: 'Đã bật xác thực 2FA TOTP thành công.', user: req.user.toSafeJSON() });
   } catch (err) {
     next(err);
   }
@@ -449,6 +747,8 @@ exports.disable2FA = async (req, res, next) => {
     req.user.twoFactorEnabled = false;
     req.user.twoFactorSecret = null;
     req.user.twoFactorTempSecret = null;
+    req.user.emailOtpHash = null;
+    req.user.emailOtpExpiresAt = null;
     await req.user.save();
 
     await logAudit(req, {

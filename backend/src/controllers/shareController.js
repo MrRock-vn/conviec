@@ -3,17 +3,54 @@ const File = require('../models/File');
 const Share = require('../models/Share');
 const ShareLink = require('../models/ShareLink');
 const User = require('../models/User');
-const { generateSecureToken, readAndDecryptFile } = require('../utils/crypto');
+const { generateSecureToken, readAndDecryptFile, signHmac, verifyHmac } = require('../utils/crypto');
+const { notifyUser } = require('../utils/wsServer');
 const { logAudit } = require('../utils/audit');
+
+function buildSignedLinkFields(link) {
+  const exp = link.expiresAt ? link.expiresAt.getTime() : Date.now() + 30 * 24 * 60 * 60 * 1000;
+  const sig = signHmac(`share:${link.token}:${exp}`);
+  return {
+    id: link._id,
+    token: link.token,
+    hasPassword: Boolean(link.passwordHash),
+    expiresAt: link.expiresAt,
+    maxDownloads: link.maxDownloads,
+    downloadCount: link.downloadCount,
+    isActive: link.isActive,
+    createdAt: link.createdAt,
+    signedExp: exp,
+    signedSig: sig,
+    signedQuery: `?exp=${exp}&sig=${sig}`,
+  };
+}
+
+function verifyOptionalSignature(req, token) {
+  const { exp, sig } = req.query || {};
+  if (!sig && !exp) return { ok: true };
+  if (!sig || !exp) {
+    return { ok: false, status: 403, error: 'Thiếu tham số chữ ký Signed URL.' };
+  }
+  const expNum = Number(exp);
+  if (!Number.isFinite(expNum) || expNum <= Date.now()) {
+    return { ok: false, status: 410, error: 'Signed URL đã hết hạn.' };
+  }
+  if (!verifyHmac(`share:${token}:${expNum}`, String(sig))) {
+    return { ok: false, status: 403, error: 'Chữ ký HMAC-SHA256 của Signed URL không hợp lệ.' };
+  }
+  return { ok: true };
+}
 
 exports.shareWithUser = async (req, res, next) => {
   try {
-    const { fileId, email, permission = 'viewer' } = req.body;
+    const { fileId, email, permission = 'view' } = req.body;
     if (!fileId || typeof email !== 'string') {
       return res.status(400).json({ error: 'Thiếu thông tin tập tin hoặc email người nhận.' });
     }
-    if (!['viewer', 'editor'].includes(permission)) {
-      return res.status(400).json({ error: 'Quyền chia sẻ phải là viewer hoặc editor.' });
+    const permMap = { viewer: 'view', editor: 'edit', view: 'view', download: 'download', edit: 'edit' };
+    const normalizedPerm = permMap[permission];
+    if (!normalizedPerm) {
+      return res.status(400).json({ error: 'Quyền chia sẻ phải là view, download hoặc edit.' });
     }
 
     const file = await File.findOne({ _id: fileId, owner: req.user._id, isTrashed: false });
@@ -31,16 +68,30 @@ exports.shareWithUser = async (req, res, next) => {
 
     const share = await Share.findOneAndUpdate(
       { file: file._id, sharedWith: targetUser._id },
-      { owner: req.user._id, permission },
+      { owner: req.user._id, permission: normalizedPerm },
       { upsert: true, returnDocument: 'after' }
     ).populate('sharedWith', 'name email');
+
+    if (file.visibility === 'private') {
+      file.visibility = 'shared';
+      await file.save();
+    }
 
     await logAudit(req, {
       action: 'FILE_SHARE_USER',
       resourceType: 'share',
       resourceId: file._id,
       status: 'success',
-      details: `Chia sẻ "${file.name}" cho ${targetUser.email} với quyền ${permission}`,
+      details: `Chia sẻ "${file.name}" cho ${targetUser.email} với quyền ${normalizedPerm}`,
+    });
+
+    notifyUser(targetUser._id, {
+      type: 'FILE_SHARED',
+      fileId: file._id,
+      fileName: file.name,
+      permission: normalizedPerm,
+      fromEmail: req.user.email,
+      message: `${req.user.name} đã chia sẻ "${file.name}" cho bạn (quyền: ${normalizedPerm}).`,
     });
 
     res.status(201).json({ share });
@@ -63,16 +114,7 @@ exports.listFileShares = async (req, res, next) => {
 
     res.json({
       shares,
-      links: links.map((l) => ({
-        id: l._id,
-        token: l.token,
-        hasPassword: Boolean(l.passwordHash),
-        expiresAt: l.expiresAt,
-        maxDownloads: l.maxDownloads,
-        downloadCount: l.downloadCount,
-        isActive: l.isActive,
-        createdAt: l.createdAt,
-      })),
+      links: links.map(buildSignedLinkFields),
     });
   } catch (err) {
     next(err);
@@ -89,6 +131,7 @@ exports.listSharedWithMe = async (req, res, next) => {
       .populate('owner', 'name email')
       .sort({ updatedAt: -1 });
 
+    const permMap = { viewer: 'view', editor: 'edit', view: 'view', download: 'download', edit: 'edit' };
     const items = shares
       .filter((s) => s.file)
       .map((s) => ({
@@ -99,9 +142,11 @@ exports.listSharedWithMe = async (req, res, next) => {
         extension: s.file.extension,
         size: s.file.size,
         encrypted: s.file.type === 'file' ? Boolean(s.file.encryption?.iv) : false,
+        tags: s.file.tags || [],
+        version: s.file.version || 1,
         createdAt: s.file.createdAt,
         updatedAt: s.file.updatedAt,
-        access: s.permission,
+        access: permMap[s.permission] || 'view',
         sharedBy: s.owner ? { name: s.owner.name, email: s.owner.email } : null,
       }));
 
@@ -173,21 +218,10 @@ exports.createShareLink = async (req, res, next) => {
       resourceType: 'share_link',
       resourceId: link._id,
       status: 'success',
-      details: `Tạo link chia sẻ công khai cho "${file.name}" (password=${Boolean(passwordHash)}, maxDownloads=${parsedMaxDownloads || 'unlimited'})`,
+      details: `Tạo Signed URL chia sẻ công khai cho "${file.name}" (password=${Boolean(passwordHash)}, maxDownloads=${parsedMaxDownloads || 'unlimited'})`,
     });
 
-    res.status(201).json({
-      link: {
-        id: link._id,
-        token: link.token,
-        hasPassword: Boolean(link.passwordHash),
-        expiresAt: link.expiresAt,
-        maxDownloads: link.maxDownloads,
-        downloadCount: link.downloadCount,
-        isActive: link.isActive,
-        createdAt: link.createdAt,
-      },
-    });
+    res.status(201).json({ link: buildSignedLinkFields(link) });
   } catch (err) {
     next(err);
   }
@@ -233,6 +267,11 @@ function validateShareLinkState(link) {
 
 exports.getPublicLinkInfo = async (req, res, next) => {
   try {
+    const sigCheck = verifyOptionalSignature(req, req.params.token);
+    if (!sigCheck.ok) {
+      return res.status(sigCheck.status).json({ error: sigCheck.error });
+    }
+
     const link = await ShareLink.findOne({ token: req.params.token })
       .populate('file', 'name size mimeType extension isTrashed createdAt')
       .populate('createdBy', 'name');
@@ -259,6 +298,11 @@ exports.getPublicLinkInfo = async (req, res, next) => {
 
 exports.downloadPublicLink = async (req, res, next) => {
   try {
+    const sigCheck = verifyOptionalSignature(req, req.params.token);
+    if (!sigCheck.ok) {
+      return res.status(sigCheck.status).json({ error: sigCheck.error });
+    }
+
     const link = await ShareLink.findOne({ token: req.params.token }).populate('file');
 
     const check = validateShareLinkState(link);
@@ -337,7 +381,7 @@ exports.downloadPublicLink = async (req, res, next) => {
       resourceType: 'share_link',
       resourceId: link._id,
       status: 'success',
-      details: `Tải tập tin "${link.file.name}" qua link công khai (lượt ${updatedLink.downloadCount}/${updatedLink.maxDownloads || '∞'})`,
+      details: `Tải xuống tập tin "${link.file.name}" qua link công khai (${updatedLink.downloadCount}/${updatedLink.maxDownloads || '∞'})`,
     });
 
     const encodedName = encodeURIComponent(link.file.name);

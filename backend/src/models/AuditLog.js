@@ -19,7 +19,7 @@ const auditLogSchema = new mongoose.Schema(
     },
     resourceType: {
       type: String,
-      enum: ['auth', 'file', 'folder', 'share', 'share_link', 'user', 'security', 'system'],
+      enum: ['auth', 'file', 'folder', 'share', 'share_link', 'user', 'security', 'approval', 'ai', 'captcha', 'system'],
       default: 'system',
     },
     resourceId: {
