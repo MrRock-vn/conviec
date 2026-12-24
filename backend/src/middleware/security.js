@@ -9,14 +9,29 @@ const { logAudit } = require('../utils/audit');
 const CSRF_COOKIE_NAME = 'sc_csrf_token';
 
 function getAllowedOrigins() {
-  return [
-    env.clientUrl,
-    process.env.RENDER_EXTERNAL_URL,
-    'http://localhost:5173',
-    'http://localhost:5000',
-    'http://localhost',
-    'https://localhost',
-  ].filter(Boolean);
+  const allowed = new Set(
+    [
+      env.clientUrl,
+      ...env.allowedOrigins,
+      process.env.RENDER_EXTERNAL_URL,
+      'http://localhost:5000',
+      'http://localhost',
+      'https://localhost',
+    ].filter(Boolean)
+  );
+  if (!env.isProd) {
+    allowed.add('http://localhost:5173');
+  }
+  return Array.from(allowed);
+}
+
+const TRYCLOUDFLARE_ORIGIN_REGEX = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)?\.(trycloudflare\.com|lhr\.life)$/;
+
+function isAllowedOrigin(origin) {
+  if (!origin) return true;
+  if (getAllowedOrigins().includes(origin)) return true;
+  if (env.allowTryCloudflare && TRYCLOUDFLARE_ORIGIN_REGEX.test(origin)) return true;
+  return false;
 }
 
 /**
@@ -56,8 +71,7 @@ function extraSecurityHeaders(req, res, next) {
  */
 const corsMiddleware = cors({
   origin: (origin, callback) => {
-    const allowed = getAllowedOrigins();
-    if (!origin || allowed.includes(origin)) {
+    if (isAllowedOrigin(origin)) {
       return callback(null, true);
     }
     return callback(new Error(`Origin ${origin} not allowed by CORS`));
@@ -78,6 +92,38 @@ const generalLimiter = rateLimit({
   legacyHeaders: false,
   skip: () => process.env.NODE_ENV === 'test',
   message: { error: 'Quá nhiều yêu cầu từ IP này. Vui lòng thử lại sau 1 phút.' },
+});
+
+/**
+ * Registration rate limiter (Anti-spam / mass account creation)
+ */
+const registerLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Quá nhiều yêu cầu đăng ký từ IP này. Vui lòng thử lại sau ít phút.' },
+});
+
+/**
+ * Public share password rate limiter (Brute-force protection on share link passwords)
+ */
+const sharePasswordLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: async (req, res) => {
+    await logAudit(req, {
+      action: 'SHARE_LINK_RATE_LIMITED',
+      resourceType: 'security',
+      status: 'blocked',
+      details: `IP vượt ngưỡng thử mật khẩu link chia sẻ (${req.params?.token?.slice(0, 8) || 'unknown'}).`,
+    });
+    res.status(429).json({
+      error: 'Quá nhiều lần thử tải hoặc nhập sai mật khẩu link chia sẻ (429 Too Many Requests).',
+    });
+  },
 });
 
 /**
@@ -182,6 +228,8 @@ function xssSanitizeMiddleware(req, res, next) {
   next();
 }
 
+const postMulterSanitize = [noSqlInjectionGuard, xssSanitizeMiddleware];
+
 /**
  * OWASP #5: CSRF Double-Submit Cookie + Origin Whitelist Protection
  * Applies to state-changing methods when cookies are present or Origin header is cross-site.
@@ -192,9 +240,8 @@ async function csrfProtection(req, res, next) {
 
   const origin = req.headers.origin;
   if (origin) {
-    const allowed = getAllowedOrigins();
     const hostOrigin = `${req.protocol}://${req.get('host')}`;
-    if (!allowed.includes(origin) && origin !== hostOrigin) {
+    if (!isAllowedOrigin(origin) && origin !== hostOrigin) {
       await logAudit(req, {
         action: 'CSRF_ORIGIN_BLOCKED',
         resourceType: 'security',
@@ -315,9 +362,12 @@ module.exports = {
   extraSecurityHeaders,
   corsMiddleware,
   generalLimiter,
+  registerLimiter,
+  sharePasswordLimiter,
   loginLimiter,
   noSqlInjectionGuard,
   xssSanitizeMiddleware,
+  postMulterSanitize,
   csrfProtection,
   blockSensitivePaths,
   enforceHttpsInProd,

@@ -99,6 +99,9 @@ export default function AdminPage() {
             <div className="stat-card">
               <div className="stat-label">Tổng tập tin (Mã hóa)</div>
               <div className="stat-value">{stats.totalFiles}</div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                {stats.storageLabel || (stats.storageProvider === 'gdrive' ? 'Google Drive' : 'Local Vault')} • AES-256-GCM
+              </div>
             </div>
             <div className="stat-card">
               <div className="stat-label">Dung lượng đã dùng</div>

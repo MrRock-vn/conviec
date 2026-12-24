@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const File = require('../models/File');
 const Share = require('../models/Share');
 const ShareLink = require('../models/ShareLink');
@@ -9,6 +10,7 @@ const { validateUploadedFile, containsPathTraversal } = require('../utils/magicB
 const { sanitizeDisplayName } = require('../utils/sanitize');
 const { notifyUser } = require('../utils/wsServer');
 const { logAudit } = require('../utils/audit');
+const env = require('../config/env');
 
 function normalizePermission(perm) {
   if (perm === 'viewer') return 'view';
@@ -56,6 +58,8 @@ function serializeFile(file, access = 'owner') {
     parentFolder: file.parentFolder,
     encrypted: file.type === 'file' ? Boolean(file.encryption?.iv) : false,
     algorithm: file.encryption?.algorithm || null,
+    storageProvider: file.storageProvider || 'local',
+    storageLabel: file.storageProvider === 'gdrive' ? 'Google Drive API' : env.storageLabel,
     sha256: file.sha256,
     visibility: file.visibility || 'private',
     approvalStatus: file.approvalStatus || 'none',
@@ -92,6 +96,9 @@ exports.serializeFile = serializeFile;
 exports.listFiles = async (req, res, next) => {
   try {
     const { parentId = null, trashed = 'false', search = '' } = req.query;
+    if (parentId && !mongoose.isValidObjectId(parentId)) {
+      return res.status(400).json({ error: 'ID thư mục không hợp lệ.' });
+    }
     const isTrashed = trashed === 'true';
 
     const query = {
@@ -169,6 +176,9 @@ exports.createFolder = async (req, res, next) => {
     }
 
     if (parentFolder) {
+      if (!mongoose.isValidObjectId(parentFolder)) {
+        return res.status(400).json({ error: 'ID thư mục cha không hợp lệ.' });
+      }
       const parent = await File.findOne({ _id: parentFolder, owner: req.user._id, type: 'folder', isTrashed: false });
       if (!parent) {
         return res.status(404).json({ error: 'Thư mục cha không tồn tại.' });
@@ -216,103 +226,133 @@ exports.uploadFile = async (req, res, next) => {
       return res.status(400).json({ error: validation.reason, code: validation.code });
     }
 
-    if (req.user.storageUsed + req.file.size > req.user.storageQuota) {
-      return res.status(413).json({
-        error: 'Dung lượng lưu trữ của bạn đã vượt quá hạn mức cho phép.',
-      });
-    }
-
+    // 2. Validate parentFolder if provided
     const parentFolder = req.body.parentFolder || null;
     if (parentFolder) {
+      if (!mongoose.isValidObjectId(parentFolder)) {
+        return res.status(400).json({ error: 'ID thư mục đích không hợp lệ.' });
+      }
       const parent = await File.findOne({ _id: parentFolder, owner: req.user._id, type: 'folder', isTrashed: false });
       if (!parent) {
         return res.status(404).json({ error: 'Thư mục đích không tồn tại.' });
       }
     }
 
-    const safeName = sanitizeDisplayName(rawOriginalName);
-    const encryptedMeta = await encryptAndSaveFile(req.file.buffer);
-    const cdnResult = await uploadToCdnIfConfigured(req.file.buffer, safeName, validation.mimeType);
-
-    // Versioning: if same filename exists in same folder for this owner, archive previous version
-    const existing = await File.findOne({
-      owner: req.user._id,
-      parentFolder: parentFolder || null,
-      name: safeName,
-      type: 'file',
-      isTrashed: false,
-    });
-
-    if (existing) {
-      existing.versions.push({
-        versionNumber: existing.version || 1,
-        storageKey: existing.storageKey,
-        encryption: existing.encryption,
-        size: existing.size,
-        sha256: existing.sha256,
-        mimeType: existing.mimeType,
-        uploadedAt: existing.updatedAt || existing.createdAt,
-        uploadedBy: req.user._id,
-      });
-      existing.version = (existing.version || 1) + 1;
-      existing.mimeType = validation.mimeType;
-      existing.extension = validation.extension;
-      existing.size = req.file.size;
-      existing.storageKey = encryptedMeta.storageKey;
-      existing.encryption = encryptedMeta.encryption;
-      existing.sha256 = encryptedMeta.sha256;
-      if (cdnResult) {
-        existing.cdnUrl = cdnResult.cdnUrl;
-        existing.cdnProvider = cdnResult.provider;
-      }
-      await existing.save();
-      await User.updateOne({ _id: req.user._id }, { $inc: { storageUsed: req.file.size } });
-
-      await logAudit(req, {
-        action: 'FILE_VERSION_UPLOAD',
-        resourceType: 'file',
-        resourceId: existing._id,
-        status: 'success',
-        details: `Cập nhật phiên bản v${existing.version} cho tập tin "${safeName}" (${req.file.size} bytes)`,
-      });
-
-      await notifySharedUsers(existing, 'FILE_UPDATED', `Tập tin "${safeName}" vừa có phiên bản mới (v${existing.version}).`);
-
-      return res.status(201).json({
-        file: serializeFile(existing, 'owner'),
-        versioned: true,
-        storageUsed: req.user.storageUsed + req.file.size,
+    // 3. Atomically reserve user storage quota (OWASP A04 race-condition protection)
+    const quotaUpdated = await User.findOneAndUpdate(
+      {
+        _id: req.user._id,
+        $expr: { $lte: [{ $add: ['$storageUsed', req.file.size] }, '$storageQuota'] },
+      },
+      { $inc: { storageUsed: req.file.size } },
+      { returnDocument: 'after' }
+    );
+    if (!quotaUpdated) {
+      return res.status(413).json({
+        error: 'Dung lượng lưu trữ của bạn đã vượt quá hạn mức cho phép.',
       });
     }
 
-    const fileDoc = await File.create({
-      name: safeName,
-      type: 'file',
-      mimeType: validation.mimeType,
-      extension: validation.extension,
-      size: req.file.size,
-      owner: req.user._id,
-      parentFolder,
-      storageKey: encryptedMeta.storageKey,
-      encryption: encryptedMeta.encryption,
-      sha256: encryptedMeta.sha256,
-      cdnUrl: cdnResult?.cdnUrl || null,
-      cdnProvider: cdnResult?.provider || 'local',
-    });
+    // 4. Sanitize display filename against XSS
+    const safeName = sanitizeDisplayName(rawOriginalName);
 
-    await User.updateOne({ _id: req.user._id }, { $inc: { storageUsed: req.file.size } });
+    // 5. Encrypt file with AES-256-GCM Envelope Encryption and persist to storage backend (Google Drive or local)
+    let encryptedMeta = null;
+    let fileDoc = null;
+    let isVersioned = false;
+    try {
+      encryptedMeta = await encryptAndSaveFile(req.file.buffer);
+      const cdnResult = await uploadToCdnIfConfigured(req.file.buffer, safeName, validation.mimeType);
+
+      // Versioning: if same filename exists in same folder for this owner, archive previous version
+      const existing = await File.findOne({
+        owner: req.user._id,
+        parentFolder: parentFolder || null,
+        name: safeName,
+        type: 'file',
+        isTrashed: false,
+      });
+
+      if (existing) {
+        isVersioned = true;
+        existing.versions.push({
+          versionNumber: existing.version || 1,
+          storageKey: existing.storageKey,
+          encryption: existing.encryption,
+          size: existing.size,
+          sha256: existing.sha256,
+          mimeType: existing.mimeType,
+          uploadedAt: existing.updatedAt || existing.createdAt,
+          uploadedBy: req.user._id,
+        });
+        existing.version = (existing.version || 1) + 1;
+        existing.mimeType = validation.mimeType;
+        existing.extension = validation.extension;
+        existing.size = req.file.size;
+        existing.storageKey = encryptedMeta.storageKey;
+        existing.storageProvider = encryptedMeta.storageProvider;
+        existing.storageFileId = encryptedMeta.storageFileId;
+        existing.encryption = encryptedMeta.encryption;
+        existing.sha256 = encryptedMeta.sha256;
+        if (cdnResult) {
+          existing.cdnUrl = cdnResult.cdnUrl;
+          existing.cdnProvider = cdnResult.provider;
+        }
+        await existing.save();
+        fileDoc = existing;
+      } else {
+        fileDoc = await File.create({
+          name: safeName,
+          type: 'file',
+          mimeType: validation.mimeType,
+          extension: validation.extension,
+          size: req.file.size,
+          owner: req.user._id,
+          parentFolder,
+          storageKey: encryptedMeta.storageKey,
+          storageProvider: encryptedMeta.storageProvider,
+          storageFileId: encryptedMeta.storageFileId,
+          encryption: encryptedMeta.encryption,
+          sha256: encryptedMeta.sha256,
+          cdnUrl: cdnResult?.cdnUrl || null,
+          cdnProvider: cdnResult?.provider || 'local',
+        });
+      }
+    } catch (uploadErr) {
+      await User.updateOne({ _id: req.user._id }, { $inc: { storageUsed: -req.file.size } }).catch(() => {});
+      if (encryptedMeta) {
+        await deleteEncryptedFile(encryptedMeta).catch(() => {});
+      }
+      throw uploadErr;
+    }
+
+    if (isVersioned) {
+      await logAudit(req, {
+        action: 'FILE_VERSION_UPLOAD',
+        resourceType: 'file',
+        resourceId: fileDoc._id,
+        status: 'success',
+        details: `Cập nhật phiên bản v${fileDoc.version} cho tập tin "${safeName}" (${req.file.size} bytes, provider=${encryptedMeta.storageProvider})`,
+      });
+      await notifySharedUsers(fileDoc, 'FILE_UPDATED', `Tập tin "${safeName}" vừa có phiên bản mới (v${fileDoc.version}).`);
+      return res.status(201).json({
+        file: serializeFile(fileDoc, 'owner'),
+        versioned: true,
+        storageUsed: quotaUpdated.storageUsed,
+      });
+    }
 
     await logAudit(req, {
       action: 'FILE_UPLOAD',
       resourceType: 'file',
       resourceId: fileDoc._id,
       status: 'success',
-      details: `Tải lên & mã hóa AES-256-GCM tập tin "${safeName}" (${req.file.size} bytes, cdn=${fileDoc.cdnProvider})`,
+      details: `Tải lên & mã hóa AES-256-GCM (${encryptedMeta.storageProvider}, cdn=${fileDoc.cdnProvider}) tập tin "${safeName}" (${req.file.size} bytes)`,
     });
 
     res.status(201).json({
       file: serializeFile(fileDoc, 'owner'),
-      storageUsed: req.user.storageUsed + req.file.size,
+      storageUsed: quotaUpdated.storageUsed,
     });
   } catch (err) {
     next(err);
@@ -336,6 +376,10 @@ exports.getFileMetadata = async (req, res, next) => {
         details: `User ${req.user.email} cố gắng truy cập trái phép metadata tập tin ${file._id}`,
       });
       return res.status(403).json({ error: 'Bạn không có quyền truy cập tập tin này (403 Forbidden).' });
+    }
+
+    if (file.isTrashed) {
+      return res.status(404).json({ error: 'Tập tin đã nằm trong thùng rác.' });
     }
 
     res.json({ file: serializeFile(file, access) });
@@ -472,6 +516,10 @@ async function streamDecryptedFile(req, res, next, disposition = 'attachment') {
       return res.status(403).json({ error: 'Bạn không có quyền truy cập tập tin này (403 Forbidden).' });
     }
 
+    if (file.isTrashed) {
+      return res.status(404).json({ error: 'Tập tin đã nằm trong thùng rác.' });
+    }
+
     if (disposition === 'attachment' && !canDownload(access)) {
       await logAudit(req, {
         action: 'PERMISSION_DOWNLOAD_DENIED',
@@ -491,7 +539,21 @@ async function streamDecryptedFile(req, res, next, disposition = 'attachment') {
       return res.status(304).end();
     }
 
-    const plainBuffer = await readAndDecryptFile(file.storageKey, file.encryption);
+    let plainBuffer;
+    try {
+      plainBuffer = await readAndDecryptFile(file);
+    } catch (decryptErr) {
+      if (decryptErr.code === 'FILE_INTEGRITY_VIOLATION') {
+        await logAudit(req, {
+          action: 'FILE_INTEGRITY_VIOLATION',
+          resourceType: 'security',
+          resourceId: file._id,
+          status: 'blocked',
+          details: `Phát hiện dữ liệu mã hóa bị sửa đổi hoặc hỏng toàn vẹn khi giải mã "${file.name}".`,
+        });
+      }
+      throw decryptErr;
+    }
     const total = plainBuffer.length;
 
     await logAudit(req, {
@@ -573,6 +635,10 @@ exports.renameFile = async (req, res, next) => {
         details: `User ${req.user.email} không có quyền đổi tên tập tin ${file._id} (access=${access})`,
       });
       return res.status(403).json({ error: 'Bạn không có quyền chỉnh sửa tập tin này.' });
+    }
+
+    if (file.isTrashed) {
+      return res.status(404).json({ error: 'Không thể đổi tên tập tin đang ở trong thùng rác.' });
     }
 
     const oldName = file.name;
@@ -667,7 +733,7 @@ async function permanentlyRemoveNode(file, ownerId) {
     }
   } else {
     if (file.storageKey) {
-      await deleteEncryptedFile(file.storageKey);
+      await deleteEncryptedFile(file);
     }
     for (const ver of file.versions || []) {
       if (ver.storageKey) await deleteEncryptedFile(ver.storageKey);
@@ -691,6 +757,13 @@ exports.permanentDeleteFile = async (req, res, next) => {
     }
 
     if (file.owner.toString() !== req.user._id.toString()) {
+      await logAudit(req, {
+        action: 'IDOR_DELETE_BLOCKED',
+        resourceType: 'security',
+        resourceId: file._id,
+        status: 'blocked',
+        details: `User ${req.user.email} cố gắng xóa vĩnh viễn tập tin ${file._id} không thuộc sở hữu.`,
+      });
       return res.status(403).json({ error: 'Bạn không có quyền xóa vĩnh viễn tập tin này.' });
     }
 

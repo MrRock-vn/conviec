@@ -69,7 +69,7 @@ exports.shareWithUser = async (req, res, next) => {
     const share = await Share.findOneAndUpdate(
       { file: file._id, sharedWith: targetUser._id },
       { owner: req.user._id, permission: normalizedPerm },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     ).populate('sharedWith', 'name email');
 
     if (file.visibility === 'private') {
@@ -232,7 +232,7 @@ exports.revokeShareLink = async (req, res, next) => {
     const link = await ShareLink.findOneAndUpdate(
       { _id: req.params.linkId, createdBy: req.user._id },
       { isActive: false },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!link) {
       return res.status(404).json({ error: 'Không tìm thấy link chia sẻ.' });
@@ -335,17 +335,53 @@ exports.downloadPublicLink = async (req, res, next) => {
       }
     }
 
-    const plainBuffer = await readAndDecryptFile(link.file.storageKey, link.file.encryption);
+    let plainBuffer;
+    try {
+      plainBuffer = await readAndDecryptFile(link.file);
+    } catch (decryptErr) {
+      if (decryptErr.code === 'FILE_INTEGRITY_VIOLATION') {
+        await logAudit(req, {
+          action: 'FILE_INTEGRITY_VIOLATION',
+          resourceType: 'security',
+          resourceId: link.file._id,
+          status: 'blocked',
+          details: `Phát hiện hỏng toàn vẹn khi giải mã link công khai "${link.file.name}".`,
+        });
+      }
+      throw decryptErr;
+    }
 
-    link.downloadCount += 1;
-    await link.save();
+    // Atomically reserve a download slot (prevents race condition on maxDownloads)
+    const updatedLink = await ShareLink.findOneAndUpdate(
+      {
+        _id: link._id,
+        isActive: true,
+        $or: [
+          { maxDownloads: null },
+          { $expr: { $lt: ['$downloadCount', '$maxDownloads'] } },
+        ],
+      },
+      { $inc: { downloadCount: 1 } },
+      { returnDocument: 'after' }
+    );
+
+    if (!updatedLink) {
+      await logAudit(req, {
+        action: 'SHARE_LINK_REJECTED',
+        resourceType: 'share_link',
+        resourceId: link._id,
+        status: 'blocked',
+        details: 'Link chia sẻ đã đạt giới hạn số lượt tải tối đa.',
+      });
+      return res.status(410).json({ error: 'Link chia sẻ đã đạt giới hạn số lượt tải tối đa.' });
+    }
 
     await logAudit(req, {
       action: 'SHARE_LINK_DOWNLOAD',
       resourceType: 'share_link',
       resourceId: link._id,
       status: 'success',
-      details: `Tải xuống tập tin "${link.file.name}" qua link công khai (${link.downloadCount}/${link.maxDownloads || '∞'})`,
+      details: `Tải xuống tập tin "${link.file.name}" qua link công khai (${updatedLink.downloadCount}/${updatedLink.maxDownloads || '∞'})`,
     });
 
     const encodedName = encodeURIComponent(link.file.name);

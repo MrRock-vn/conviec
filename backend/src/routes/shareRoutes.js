@@ -1,12 +1,13 @@
 const express = require('express');
 const shareController = require('../controllers/shareController');
 const { authenticate } = require('../middleware/auth');
+const { sharePasswordLimiter } = require('../middleware/security');
 
 const router = express.Router();
 
 // Public share link endpoints (no auth required)
 router.get('/public/:token', shareController.getPublicLinkInfo);
-router.post('/public/:token/download', shareController.downloadPublicLink);
+router.post('/public/:token/download', sharePasswordLimiter, shareController.downloadPublicLink);
 
 // Authenticated sharing endpoints
 router.use(authenticate);

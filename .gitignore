@@ -7,3 +7,4 @@ backend/storage/*.enc
 *.log
 .DS_Store
 Thumbs.db
+cloudflared-drive.yml

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import api, { setAccessToken, getAccessToken } from '../api/client';
+import api, { setAccessToken, getAccessToken, refreshSession } from '../api/client';
 
 const AuthContext = createContext(null);
 
@@ -20,11 +20,30 @@ export function AuthProvider({ children }) {
   };
 
   useEffect(() => {
-    if (getAccessToken()) {
-      fetchMe();
-    } else {
-      setLoading(false);
+    let active = true;
+    async function restoreSession() {
+      if (getAccessToken()) {
+        await fetchMe();
+        return;
+      }
+      try {
+        const data = await refreshSession();
+        if (active) {
+          setUser(data.user);
+        }
+      } catch {
+        if (active) {
+          setUser(null);
+          setAccessToken(null);
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
     }
+    restoreSession();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const loginSuccess = (accessToken, userData) => {

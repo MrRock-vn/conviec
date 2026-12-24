@@ -3,6 +3,19 @@ const File = require('../models/File');
 const ShareLink = require('../models/ShareLink');
 const AuditLog = require('../models/AuditLog');
 const { logAudit } = require('../utils/audit');
+const { getActiveProvider } = require('../utils/storage');
+const env = require('../config/env');
+
+const ALLOWED_RESOURCE_TYPES = new Set([
+  'auth',
+  'file',
+  'folder',
+  'share',
+  'share_link',
+  'user',
+  'security',
+  'system',
+]);
 
 exports.getStats = async (req, res, next) => {
   try {
@@ -34,6 +47,8 @@ exports.getStats = async (req, res, next) => {
       blockedEvents,
       totalStorageUsed: storage.totalUsed,
       totalStorageQuota: storage.totalQuota,
+      storageProvider: getActiveProvider(),
+      storageLabel: env.storageLabel,
     });
   } catch (err) {
     next(err);
@@ -94,7 +109,7 @@ exports.getAuditLogs = async (req, res, next) => {
     if (status && ['success', 'failure', 'blocked'].includes(status)) {
       query.status = status;
     }
-    if (resourceType) {
+    if (typeof resourceType === 'string' && ALLOWED_RESOURCE_TYPES.has(resourceType)) {
       query.resourceType = resourceType;
     }
 

@@ -2,6 +2,8 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 
+const JWT_ALGORITHM = 'HS256';
+
 function signAccessToken(user) {
   return jwt.sign(
     {
@@ -12,7 +14,7 @@ function signAccessToken(user) {
       jti: crypto.randomUUID(),
     },
     env.jwtAccessSecret,
-    { expiresIn: env.jwtAccessExpires }
+    { algorithm: JWT_ALGORITHM, expiresIn: env.jwtAccessExpires }
   );
 }
 
@@ -23,7 +25,7 @@ function signRefreshToken(user) {
       type: 'refresh',
     },
     env.jwtRefreshSecret,
-    { expiresIn: env.jwtRefreshExpires }
+    { algorithm: JWT_ALGORITHM, expiresIn: env.jwtRefreshExpires }
   );
 }
 
@@ -34,12 +36,12 @@ function signTemp2FAToken(user) {
       type: '2fa_pending',
     },
     env.jwtAccessSecret,
-    { expiresIn: '5m' }
+    { algorithm: JWT_ALGORITHM, expiresIn: '5m' }
   );
 }
 
 function verifyAccessToken(token) {
-  const payload = jwt.verify(token, env.jwtAccessSecret);
+  const payload = jwt.verify(token, env.jwtAccessSecret, { algorithms: [JWT_ALGORITHM] });
   if (payload.type !== 'access') {
     throw new Error('Invalid token type');
   }
@@ -47,7 +49,7 @@ function verifyAccessToken(token) {
 }
 
 function verifyRefreshToken(token) {
-  const payload = jwt.verify(token, env.jwtRefreshSecret);
+  const payload = jwt.verify(token, env.jwtRefreshSecret, { algorithms: [JWT_ALGORITHM] });
   if (payload.type !== 'refresh') {
     throw new Error('Invalid token type');
   }
@@ -55,7 +57,7 @@ function verifyRefreshToken(token) {
 }
 
 function verifyTemp2FAToken(token) {
-  const payload = jwt.verify(token, env.jwtAccessSecret);
+  const payload = jwt.verify(token, env.jwtAccessSecret, { algorithms: [JWT_ALGORITHM] });
   if (payload.type !== '2fa_pending') {
     throw new Error('Invalid 2FA token type');
   }

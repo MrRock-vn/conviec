@@ -38,8 +38,17 @@ const fileSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
-    // Random UUID filename on disk (never uses user-supplied filename -> prevents path traversal)
+    // Random UUID filename on storage backend (never uses user-supplied filename -> prevents path traversal)
     storageKey: {
+      type: String,
+      default: null,
+    },
+    storageProvider: {
+      type: String,
+      enum: ['local', 'gdrive'],
+      default: 'local',
+    },
+    storageFileId: {
       type: String,
       default: null,
     },

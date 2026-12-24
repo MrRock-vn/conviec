@@ -5,15 +5,10 @@ const api = axios.create({
   withCredentials: true,
 });
 
-let accessTokenMemory = localStorage.getItem('sc_access_token') || null;
+let accessTokenMemory = null;
 
 export function setAccessToken(token) {
-  accessTokenMemory = token;
-  if (token) {
-    localStorage.setItem('sc_access_token', token);
-  } else {
-    localStorage.removeItem('sc_access_token');
-  }
+  accessTokenMemory = token || null;
 }
 
 export function getAccessToken() {
@@ -41,6 +36,19 @@ api.interceptors.request.use((config) => {
 
 let refreshPromise = null;
 
+export async function refreshSession() {
+  if (!refreshPromise) {
+    refreshPromise = axios
+      .post('/api/auth/refresh', {}, { withCredentials: true })
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  const { data } = await refreshPromise;
+  setAccessToken(data.accessToken);
+  return data;
+}
+
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -54,15 +62,7 @@ api.interceptors.response.use(
     ) {
       original._retry = true;
       try {
-        if (!refreshPromise) {
-          refreshPromise = axios
-            .post('/api/auth/refresh', {}, { withCredentials: true })
-            .finally(() => {
-              refreshPromise = null;
-            });
-        }
-        const { data } = await refreshPromise;
-        setAccessToken(data.accessToken);
+        const data = await refreshSession();
         original.headers.Authorization = `Bearer ${data.accessToken}`;
         return api(original);
       } catch {

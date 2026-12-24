@@ -1,7 +1,7 @@
 const express = require('express');
 const authController = require('../controllers/authController');
 const { authenticate } = require('../middleware/auth');
-const { loginLimiter } = require('../middleware/security');
+const { loginLimiter, registerLimiter } = require('../middleware/security');
 
 const router = express.Router();
 
@@ -9,7 +9,7 @@ router.get('/csrf-token', authController.getCsrfToken);
 router.get('/captcha/challenge', authController.getCaptchaChallenge);
 router.post('/captcha/verify', authController.verifyCaptcha);
 
-router.post('/register', authController.register);
+router.post('/register', registerLimiter, authController.register);
 router.post('/login', loginLimiter, authController.login);
 router.post('/verify-2fa', loginLimiter, authController.verify2FA);
 router.post('/forgot-password', loginLimiter, authController.forgotPassword);

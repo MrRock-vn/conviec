@@ -484,7 +484,12 @@ export default function DrivePage() {
                     <td>
                       {file.type === 'file' ? (
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                          <span className="badge badge-green"><ShieldCheck size={11} /> AES-256</span>
+                          <span className="badge badge-green">
+                            <ShieldCheck size={11} /> AES-256-GCM
+                          </span>
+                          <span className="badge badge-blue">
+                            {file.storageLabel || (file.storageProvider === 'gdrive' ? 'Google Drive' : 'Local Vault')}
+                          </span>
                           {file.version > 1 && <span className="badge badge-blue">v{file.version}</span>}
                           {section === 'shared' && <span className="badge badge-amber">{file.access}</span>}
                         </div>

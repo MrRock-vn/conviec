@@ -3,17 +3,37 @@ services:
     image: mongo:7
     container_name: securecloud-mongo
     restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-securecloud_admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?MONGO_INITDB_ROOT_PASSWORD is required in .env}
+      MONGO_INITDB_DATABASE: securecloud_drive
+    ports:
+      - "127.0.0.1:27017:27017"
     volumes:
       - mongo_data:/data/db
     networks:
-      - securecloud-net
+      - app_net
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "-u",
+          "${MONGO_INITDB_ROOT_USERNAME:-securecloud_admin}",
+          "-p",
+          "${MONGO_INITDB_ROOT_PASSWORD}",
+          "--authenticationDatabase",
+          "admin",
+          "--eval",
+          "db.adminCommand('ping')",
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
 
   api:
+    profiles: ["docker-api"]
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -25,20 +45,29 @@ services:
     environment:
       PORT: 5000
       NODE_ENV: production
-      MONGO_URI: mongodb://mongo:27017/securecloud_drive
-      CLIENT_URL: https://localhost
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-securecloud_access_secret_key_change_in_prod_2026_!@#}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-securecloud_refresh_secret_key_change_in_prod_2026_!@#}
-      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      MONGO_URI: mongodb://${MONGO_INITDB_ROOT_USERNAME:-securecloud_admin}:${MONGO_INITDB_ROOT_PASSWORD}@mongo:27017/securecloud_drive?authSource=admin
+      CLIENT_URL: ${CLIENT_URL:-https://localhost}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://localhost}
+      ALLOW_TRYCLOUDFLARE: ${ALLOW_TRYCLOUDFLARE:-true}
+      SEED_DEMO_USERS: ${SEED_DEMO_USERS:-true}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required in .env}
+      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:?MASTER_ENCRYPTION_KEY is required in .env}
       UPLOAD_DIR: /app/storage
-      MAX_FILE_SIZE_MB: 25
-      DEFAULT_USER_QUOTA_MB: 500
-      LOGIN_RATE_LIMIT_MAX: 5
-      LOGIN_RATE_LIMIT_WINDOW_MS: 60000
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      STORAGE_LABEL: ${STORAGE_LABEL:-Local Vault}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REFRESH_TOKEN: ${GOOGLE_REFRESH_TOKEN:-}
+      GOOGLE_DRIVE_FOLDER_ID: ${GOOGLE_DRIVE_FOLDER_ID:-}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-25}
+      DEFAULT_USER_QUOTA_MB: ${DEFAULT_USER_QUOTA_MB:-500}
+      LOGIN_RATE_LIMIT_MAX: ${LOGIN_RATE_LIMIT_MAX:-5}
+      LOGIN_RATE_LIMIT_WINDOW_MS: ${LOGIN_RATE_LIMIT_WINDOW_MS:-60000}
     volumes:
       - encrypted_storage:/app/storage
     networks:
-      - securecloud-net
+      - app_net
 
   web:
     build:
@@ -47,7 +76,7 @@ services:
     container_name: securecloud-web
     restart: unless-stopped
     networks:
-      - securecloud-net
+      - app_net
 
   nginx:
     build:
@@ -56,18 +85,20 @@ services:
     container_name: securecloud-nginx
     restart: unless-stopped
     depends_on:
-      - api
       - web
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "80:80"
       - "443:443"
+      - "127.0.0.1:8080:8080"
     networks:
-      - securecloud-net
+      - app_net
 
 volumes:
   mongo_data:
   encrypted_storage:
 
 networks:
-  securecloud-net:
+  app_net:
     driver: bridge

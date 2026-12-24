@@ -15,6 +15,8 @@ const {
   noStoreSensitiveCache,
   antiOpenRedirect,
 } = require('./middleware/security');
+const { getActiveProvider } = require('./utils/storage');
+const env = require('./config/env');
 const errorHandler = require('./middleware/errorHandler');
 
 const authRoutes = require('./routes/authRoutes');
@@ -57,6 +59,8 @@ app.get('/api/health', (req, res) => {
     status: 'ok',
     service: 'SecureCloud Drive API',
     encryption: 'AES-256-GCM (Envelope Encryption)',
+    storageProvider: getActiveProvider(),
+    storageLabel: env.storageLabel,
     features: ['permissions', 'history', 'range-stream', 'email-2fa', 'jigsaw-captcha', 'approval', 'websocket', 'gemini-ai', 'owasp-10'],
     timestamp: new Date().toISOString(),
   });
