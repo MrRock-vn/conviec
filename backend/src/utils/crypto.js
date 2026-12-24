@@ -118,6 +118,28 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function signHmac(data) {
+  return crypto.createHmac('sha256', env.hmacSecret).update(String(data)).digest('hex');
+}
+
+function verifyHmac(data, signature) {
+  if (typeof signature !== 'string' || !signature) return false;
+  const expected = signHmac(data);
+  return timingSafeEqualStr(expected, signature);
+}
+
+function generateOtp6() {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
 function generateSecureToken(bytes = 24) {
   return crypto.randomBytes(bytes).toString('base64url');
 }
@@ -127,5 +149,9 @@ module.exports = {
   readAndDecryptFile,
   deleteEncryptedFile,
   hashToken,
+  timingSafeEqualStr,
+  signHmac,
+  verifyHmac,
+  generateOtp6,
   generateSecureToken,
 };

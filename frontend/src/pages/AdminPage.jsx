@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Shield, ArrowLeft, Users, Activity, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Shield, ArrowLeft, Users, Activity, RefreshCw, ShieldAlert, ClipboardCheck, Check, X } from 'lucide-react';
 import api from '../api/client';
 import { formatBytes, formatDate } from '../utils/format';
 
@@ -10,22 +10,38 @@ export default function AdminPage() {
   const [stats, setStats] = useState(null);
   const [users, setUsers] = useState([]);
   const [logs, setLogs] = useState([]);
+  const [approvals, setApprovals] = useState([]);
   const [logStatusFilter, setLogStatusFilter] = useState('');
   const [error, setError] = useState('');
 
   const loadAll = async () => {
     setError('');
     try {
-      const [statsRes, usersRes, logsRes] = await Promise.all([
+      const [statsRes, usersRes, logsRes, approvalsRes] = await Promise.all([
         api.get('/admin/stats'),
         api.get('/admin/users'),
         api.get('/admin/audit-logs', { params: { status: logStatusFilter, limit: 150 } }),
+        api.get('/approvals'),
       ]);
       setStats(statsRes.data);
       setUsers(usersRes.data.users || []);
       setLogs(logsRes.data.logs || []);
+      setApprovals(approvalsRes.data.requests || []);
     } catch (err) {
       setError(err.response?.data?.error || 'Không thể tải dữ liệu quản trị.');
+    }
+  };
+
+  const handleReviewApproval = async (reqItem, decision) => {
+    const reviewNote =
+      decision === 'rejected'
+        ? window.prompt('Nhập lý do từ chối:', 'Nội dung chưa phù hợp quy định') || ''
+        : window.prompt('Ghi chú phê duyệt (tùy chọn):', 'Đã duyệt') || '';
+    try {
+      await api.patch(`/approvals/${reqItem._id}/review`, { decision, reviewNote });
+      loadAll();
+    } catch (err) {
+      alert(err.response?.data?.error || 'Không thể xử lý xét duyệt.');
     }
   };
 
@@ -108,6 +124,10 @@ export default function AdminPage() {
               <Users size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
               Quản lý người dùng ({users.length})
             </button>
+            <button className={`tab-btn ${tab === 'approvals' ? 'active' : ''}`} onClick={() => setTab('approvals')}>
+              <ClipboardCheck size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+              Xét duyệt ({approvals.filter((a) => a.status === 'pending').length} chờ)
+            </button>
             <button className={`tab-btn ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
               <Activity size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
               Audit Log ({logs.length})
@@ -166,6 +186,58 @@ export default function AdminPage() {
                       >
                         {u.isActive ? 'Khóa' : 'Mở khóa'}
                       </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {tab === 'approvals' && (
+            <table className="file-table">
+              <thead>
+                <tr>
+                  <th>Người gửi</th>
+                  <th>Loại</th>
+                  <th>Nội dung & Lý do</th>
+                  <th>Trạng thái</th>
+                  <th style={{ textAlign: 'right' }}>Xét duyệt</th>
+                </tr>
+              </thead>
+              <tbody>
+                {approvals.map((r) => (
+                  <tr key={r._id}>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{r.user?.name}</div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{r.user?.email}</div>
+                    </td>
+                    <td>
+                      <span className="badge badge-blue">
+                        {r.type === 'public_file' ? 'Công khai file' : 'Tăng Quota'}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: 13 }}>
+                      <div><strong>{r.type === 'public_file' ? r.file?.name : `${r.requestedQuotaMB} MB`}</strong></div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{r.reason || '—'}</div>
+                    </td>
+                    <td>
+                      <span className={`badge ${r.status === 'approved' ? 'badge-green' : r.status === 'rejected' ? 'badge-red' : 'badge-amber'}`}>
+                        {r.status}
+                      </span>
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      {r.status === 'pending' ? (
+                        <>
+                          <button className="btn btn-primary" style={{ padding: '5px 10px', fontSize: 12, marginRight: 6 }} onClick={() => handleReviewApproval(r, 'approved')}>
+                            <Check size={13} /> Duyệt
+                          </button>
+                          <button className="btn btn-danger" style={{ padding: '5px 10px', fontSize: 12 }} onClick={() => handleReviewApproval(r, 'rejected')}>
+                            <X size={13} /> Từ chối
+                          </button>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{r.reviewNote || 'Đã xử lý'}</span>
+                      )}
                     </td>
                   </tr>
                 ))}

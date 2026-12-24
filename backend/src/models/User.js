@@ -30,6 +30,11 @@ const userSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    twoFactorMethod: {
+      type: String,
+      enum: ['email', 'totp'],
+      default: 'email',
+    },
     twoFactorSecret: {
       type: String,
       default: null,
@@ -37,6 +42,30 @@ const userSchema = new mongoose.Schema(
     twoFactorTempSecret: {
       type: String,
       default: null,
+    },
+    emailOtpHash: {
+      type: String,
+      default: null,
+    },
+    emailOtpExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    emailOtpAttempts: {
+      type: Number,
+      default: 0,
+    },
+    resetOtpHash: {
+      type: String,
+      default: null,
+    },
+    resetOtpExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    resetOtpAttempts: {
+      type: Number,
+      default: 0,
     },
     storageUsed: {
       type: Number,
@@ -71,6 +100,7 @@ userSchema.methods.toSafeJSON = function () {
     email: this.email,
     role: this.role,
     twoFactorEnabled: this.twoFactorEnabled,
+    twoFactorMethod: this.twoFactorMethod || 'email',
     storageUsed: this.storageUsed,
     storageQuota: this.storageQuota,
     isActive: this.isActive,

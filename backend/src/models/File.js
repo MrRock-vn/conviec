@@ -56,6 +56,63 @@ const fileSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    visibility: {
+      type: String,
+      enum: ['private', 'shared', 'public'],
+      default: 'private',
+      index: true,
+    },
+    approvalStatus: {
+      type: String,
+      enum: ['none', 'pending', 'approved', 'rejected'],
+      default: 'none',
+    },
+    cdnUrl: {
+      type: String,
+      default: null,
+    },
+    cdnProvider: {
+      type: String,
+      enum: ['local', 'cloudinary', 'r2'],
+      default: 'local',
+    },
+    tags: {
+      type: [String],
+      default: [],
+    },
+    description: {
+      type: String,
+      default: '',
+      maxlength: 1000,
+    },
+    aiSummary: {
+      type: String,
+      default: '',
+      maxlength: 2000,
+    },
+    version: {
+      type: Number,
+      default: 1,
+    },
+    versions: [
+      {
+        versionNumber: Number,
+        storageKey: String,
+        encryption: {
+          algorithm: String,
+          iv: String,
+          authTag: String,
+          encryptedDek: String,
+          dekIv: String,
+          dekAuthTag: String,
+        },
+        size: Number,
+        sha256: String,
+        mimeType: String,
+        uploadedAt: { type: Date, default: Date.now },
+        uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      },
+    ],
     isTrashed: {
       type: Boolean,
       default: false,
