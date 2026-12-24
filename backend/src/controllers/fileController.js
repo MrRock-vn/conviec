@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const File = require('../models/File');
 const Share = require('../models/Share');
 const ShareLink = require('../models/ShareLink');
@@ -6,6 +7,7 @@ const { encryptAndSaveFile, readAndDecryptFile, deleteEncryptedFile } = require(
 const { validateUploadedFile, containsPathTraversal } = require('../utils/magicBytes');
 const { sanitizeDisplayName } = require('../utils/sanitize');
 const { logAudit } = require('../utils/audit');
+const env = require('../config/env');
 
 /**
  * Resolve user's access level on a file: 'owner' | 'editor' | 'viewer' | null
@@ -33,6 +35,8 @@ function serializeFile(file, access = 'owner') {
     parentFolder: file.parentFolder,
     encrypted: file.type === 'file' ? Boolean(file.encryption?.iv) : false,
     algorithm: file.encryption?.algorithm || null,
+    storageProvider: file.storageProvider || 'local',
+    storageLabel: file.storageProvider === 'gdrive' ? 'Google Drive API' : env.storageLabel,
     sha256: file.sha256,
     isTrashed: file.isTrashed,
     trashedAt: file.trashedAt,
@@ -45,6 +49,9 @@ function serializeFile(file, access = 'owner') {
 exports.listFiles = async (req, res, next) => {
   try {
     const { parentId = null, trashed = 'false', search = '' } = req.query;
+    if (parentId && !mongoose.isValidObjectId(parentId)) {
+      return res.status(400).json({ error: 'ID thư mục không hợp lệ.' });
+    }
     const isTrashed = trashed === 'true';
 
     const query = {
@@ -102,6 +109,9 @@ exports.createFolder = async (req, res, next) => {
     }
 
     if (parentFolder) {
+      if (!mongoose.isValidObjectId(parentFolder)) {
+        return res.status(400).json({ error: 'ID thư mục cha không hợp lệ.' });
+      }
       const parent = await File.findOne({ _id: parentFolder, owner: req.user._id, type: 'folder', isTrashed: false });
       if (!parent) {
         return res.status(404).json({ error: 'Thư mục cha không tồn tại.' });
@@ -152,54 +162,74 @@ exports.uploadFile = async (req, res, next) => {
       return res.status(400).json({ error: validation.reason, code: validation.code });
     }
 
-    // 2. Check user storage quota
-    if (req.user.storageUsed + req.file.size > req.user.storageQuota) {
-      return res.status(413).json({
-        error: 'Dung lượng lưu trữ của bạn đã vượt quá hạn mức cho phép.',
-      });
-    }
-
-    // 3. Validate parentFolder if provided
+    // 2. Validate parentFolder if provided
     const parentFolder = req.body.parentFolder || null;
     if (parentFolder) {
+      if (!mongoose.isValidObjectId(parentFolder)) {
+        return res.status(400).json({ error: 'ID thư mục đích không hợp lệ.' });
+      }
       const parent = await File.findOne({ _id: parentFolder, owner: req.user._id, type: 'folder', isTrashed: false });
       if (!parent) {
         return res.status(404).json({ error: 'Thư mục đích không tồn tại.' });
       }
     }
 
+    // 3. Atomically reserve user storage quota (OWASP A04 race-condition protection)
+    const quotaUpdated = await User.findOneAndUpdate(
+      {
+        _id: req.user._id,
+        $expr: { $lte: [{ $add: ['$storageUsed', req.file.size] }, '$storageQuota'] },
+      },
+      { $inc: { storageUsed: req.file.size } },
+      { returnDocument: 'after' }
+    );
+    if (!quotaUpdated) {
+      return res.status(413).json({
+        error: 'Dung lượng lưu trữ của bạn đã vượt quá hạn mức cho phép.',
+      });
+    }
+
     // 4. Sanitize display filename against XSS
     const safeName = sanitizeDisplayName(rawOriginalName);
 
-    // 5. Encrypt file with AES-256-GCM Envelope Encryption and write to disk
-    const encryptedMeta = await encryptAndSaveFile(req.file.buffer);
-
-    const fileDoc = await File.create({
-      name: safeName,
-      type: 'file',
-      mimeType: validation.mimeType,
-      extension: validation.extension,
-      size: req.file.size,
-      owner: req.user._id,
-      parentFolder,
-      storageKey: encryptedMeta.storageKey,
-      encryption: encryptedMeta.encryption,
-      sha256: encryptedMeta.sha256,
-    });
-
-    await User.updateOne({ _id: req.user._id }, { $inc: { storageUsed: req.file.size } });
+    // 5. Encrypt file with AES-256-GCM Envelope Encryption and persist to storage backend (Google Drive or local)
+    let encryptedMeta = null;
+    let fileDoc = null;
+    try {
+      encryptedMeta = await encryptAndSaveFile(req.file.buffer);
+      fileDoc = await File.create({
+        name: safeName,
+        type: 'file',
+        mimeType: validation.mimeType,
+        extension: validation.extension,
+        size: req.file.size,
+        owner: req.user._id,
+        parentFolder,
+        storageKey: encryptedMeta.storageKey,
+        storageProvider: encryptedMeta.storageProvider,
+        storageFileId: encryptedMeta.storageFileId,
+        encryption: encryptedMeta.encryption,
+        sha256: encryptedMeta.sha256,
+      });
+    } catch (uploadErr) {
+      await User.updateOne({ _id: req.user._id }, { $inc: { storageUsed: -req.file.size } }).catch(() => {});
+      if (encryptedMeta) {
+        await deleteEncryptedFile(encryptedMeta).catch(() => {});
+      }
+      throw uploadErr;
+    }
 
     await logAudit(req, {
       action: 'FILE_UPLOAD',
       resourceType: 'file',
       resourceId: fileDoc._id,
       status: 'success',
-      details: `Tải lên & mã hóa AES-256-GCM tập tin "${safeName}" (${req.file.size} bytes)`,
+      details: `Tải lên & mã hóa AES-256-GCM (${encryptedMeta.storageProvider}) tập tin "${safeName}" (${req.file.size} bytes)`,
     });
 
     res.status(201).json({
       file: serializeFile(fileDoc, 'owner'),
-      storageUsed: req.user.storageUsed + req.file.size,
+      storageUsed: quotaUpdated.storageUsed,
     });
   } catch (err) {
     next(err);
@@ -223,6 +253,10 @@ exports.getFileMetadata = async (req, res, next) => {
         details: `User ${req.user.email} cố gắng truy cập trái phép metadata tập tin ${file._id}`,
       });
       return res.status(403).json({ error: 'Bạn không có quyền truy cập tập tin này (403 Forbidden).' });
+    }
+
+    if (file.isTrashed) {
+      return res.status(404).json({ error: 'Tập tin đã nằm trong thùng rác.' });
     }
 
     res.json({ file: serializeFile(file, access) });
@@ -250,7 +284,25 @@ async function streamDecryptedFile(req, res, next, disposition = 'attachment') {
       return res.status(403).json({ error: 'Bạn không có quyền truy cập tập tin này (403 Forbidden).' });
     }
 
-    const plainBuffer = await readAndDecryptFile(file.storageKey, file.encryption);
+    if (file.isTrashed) {
+      return res.status(404).json({ error: 'Tập tin đã nằm trong thùng rác.' });
+    }
+
+    let plainBuffer;
+    try {
+      plainBuffer = await readAndDecryptFile(file);
+    } catch (decryptErr) {
+      if (decryptErr.code === 'FILE_INTEGRITY_VIOLATION') {
+        await logAudit(req, {
+          action: 'FILE_INTEGRITY_VIOLATION',
+          resourceType: 'security',
+          resourceId: file._id,
+          status: 'blocked',
+          details: `Phát hiện dữ liệu mã hóa bị sửa đổi hoặc hỏng toàn vẹn khi giải mã "${file.name}".`,
+        });
+      }
+      throw decryptErr;
+    }
 
     await logAudit(req, {
       action: disposition === 'inline' ? 'FILE_PREVIEW' : 'FILE_DOWNLOAD',
@@ -310,6 +362,10 @@ exports.renameFile = async (req, res, next) => {
         details: `User ${req.user.email} không có quyền đổi tên tập tin ${file._id}`,
       });
       return res.status(403).json({ error: 'Bạn không có quyền chỉnh sửa tập tin này.' });
+    }
+
+    if (file.isTrashed) {
+      return res.status(404).json({ error: 'Không thể đổi tên tập tin đang ở trong thùng rác.' });
     }
 
     const oldName = file.name;
@@ -402,7 +458,7 @@ async function permanentlyRemoveNode(file, ownerId) {
     }
   } else {
     if (file.storageKey) {
-      await deleteEncryptedFile(file.storageKey);
+      await deleteEncryptedFile(file);
     }
     reclaimedBytes += file.size || 0;
   }
@@ -422,6 +478,13 @@ exports.permanentDeleteFile = async (req, res, next) => {
     }
 
     if (file.owner.toString() !== req.user._id.toString()) {
+      await logAudit(req, {
+        action: 'IDOR_DELETE_BLOCKED',
+        resourceType: 'security',
+        resourceId: file._id,
+        status: 'blocked',
+        details: `User ${req.user.email} cố gắng xóa vĩnh viễn tập tin ${file._id} không thuộc sở hữu.`,
+      });
       return res.status(403).json({ error: 'Bạn không có quyền xóa vĩnh viễn tập tin này.' });
     }
 

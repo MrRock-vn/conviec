@@ -66,11 +66,11 @@ export default function RegisterPage() {
             />
           </div>
           <div className="form-group">
-            <label className="form-label">Mật khẩu (tối thiểu 8 ký tự)</label>
+            <label className="form-label">Mật khẩu (8+ ký tự, gồm hoa, thường, số & ký tự đặc biệt)</label>
             <input
               type="password"
               className="form-input"
-              placeholder="••••••••"
+              placeholder="Ví dụ: Secure@2026"
               minLength={8}
               value={password}
               onChange={(e) => setPassword(e.target.value)}

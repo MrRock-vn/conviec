@@ -1,11 +1,11 @@
 const express = require('express');
 const authController = require('../controllers/authController');
 const { authenticate } = require('../middleware/auth');
-const { loginLimiter } = require('../middleware/security');
+const { loginLimiter, registerLimiter } = require('../middleware/security');
 
 const router = express.Router();
 
-router.post('/register', authController.register);
+router.post('/register', registerLimiter, authController.register);
 router.post('/login', loginLimiter, authController.login);
 router.post('/verify-2fa', loginLimiter, authController.verify2FA);
 router.post('/refresh', authController.refresh);

@@ -23,13 +23,27 @@ const helmetMiddleware = helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },
 });
 
+const TRYCLOUDFLARE_ORIGIN_REGEX = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)?\.(trycloudflare\.com|lhr\.life)$/;
+
 /**
  * Strict CORS configuration allowing credentials (httpOnly refresh cookie)
  */
 const corsMiddleware = cors({
   origin: (origin, callback) => {
-    const allowed = [env.clientUrl, 'http://localhost:5173', 'http://localhost', 'https://localhost'];
-    if (!origin || allowed.includes(origin)) {
+    const allowed = new Set(
+      [env.clientUrl, ...env.allowedOrigins].filter(Boolean)
+    );
+    if (!env.isProd) {
+      allowed.add('http://localhost:5173');
+      allowed.add('http://localhost');
+      allowed.add('https://localhost');
+    }
+
+    if (
+      !origin ||
+      allowed.has(origin) ||
+      (env.allowTryCloudflare && TRYCLOUDFLARE_ORIGIN_REGEX.test(origin))
+    ) {
       return callback(null, true);
     }
     return callback(new Error(`Origin ${origin} not allowed by CORS`));
@@ -49,6 +63,38 @@ const generalLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Quá nhiều yêu cầu từ IP này. Vui lòng thử lại sau 1 phút.' },
+});
+
+/**
+ * Registration rate limiter (Anti-spam / mass account creation)
+ */
+const registerLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Quá nhiều yêu cầu đăng ký từ IP này. Vui lòng thử lại sau ít phút.' },
+});
+
+/**
+ * Public share password rate limiter (Brute-force protection on share link passwords)
+ */
+const sharePasswordLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: async (req, res) => {
+    await logAudit(req, {
+      action: 'SHARE_LINK_RATE_LIMITED',
+      resourceType: 'security',
+      status: 'blocked',
+      details: `IP vượt ngưỡng thử mật khẩu link chia sẻ (${req.params?.token?.slice(0, 8) || 'unknown'}).`,
+    });
+    res.status(429).json({
+      error: 'Quá nhiều lần thử tải hoặc nhập sai mật khẩu link chia sẻ (429 Too Many Requests).',
+    });
+  },
 });
 
 /**
@@ -112,11 +158,16 @@ function xssSanitizeMiddleware(req, res, next) {
   next();
 }
 
+const postMulterSanitize = [noSqlInjectionGuard, xssSanitizeMiddleware];
+
 module.exports = {
   helmetMiddleware,
   corsMiddleware,
   generalLimiter,
+  registerLimiter,
+  sharePasswordLimiter,
   loginLimiter,
   noSqlInjectionGuard,
   xssSanitizeMiddleware,
+  postMulterSanitize,
 };

@@ -9,6 +9,8 @@ const {
   noSqlInjectionGuard,
   xssSanitizeMiddleware,
 } = require('./middleware/security');
+const { getActiveProvider } = require('./utils/storage');
+const env = require('./config/env');
 const errorHandler = require('./middleware/errorHandler');
 
 const authRoutes = require('./routes/authRoutes');
@@ -17,6 +19,7 @@ const shareRoutes = require('./routes/shareRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 
 const app = express();
+app.disable('x-powered-by');
 
 // Trust Nginx reverse proxy for accurate IP rate-limiting & audit logs
 app.set('trust proxy', 1);
@@ -41,6 +44,8 @@ app.get('/api/health', (req, res) => {
     status: 'ok',
     service: 'SecureCloud Drive API',
     encryption: 'AES-256-GCM (Envelope Encryption)',
+    storageProvider: getActiveProvider(),
+    storageLabel: env.storageLabel,
     timestamp: new Date().toISOString(),
   });
 });

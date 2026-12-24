@@ -7,13 +7,27 @@ const {
   signAccessToken,
   signRefreshToken,
   signTemp2FAToken,
+  verifyAccessToken,
   verifyRefreshToken,
   verifyTemp2FAToken,
 } = require('../utils/jwt');
-const { hashToken } = require('../utils/crypto');
+const { hashToken, encryptSecret, decryptSecret } = require('../utils/crypto');
 const { logAudit, getClientIp } = require('../utils/audit');
 
 const REFRESH_COOKIE_NAME = 'sc_refresh_token';
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const ACCOUNT_LOCK_DURATION_MS = 5 * 60 * 1000;
+
+function isStrongPassword(password) {
+  if (typeof password !== 'string') return false;
+  if (password.length < 8 || password.length > 72) return false;
+  return (
+    /[a-z]/.test(password) &&
+    /[A-Z]/.test(password) &&
+    /[0-9]/.test(password) &&
+    /[^A-Za-z0-9]/.test(password)
+  );
+}
 
 function setRefreshCookie(res, token) {
   res.cookie(REFRESH_COOKIE_NAME, token, {
@@ -71,8 +85,10 @@ exports.register = async (req, res, next) => {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       return res.status(400).json({ error: 'Địa chỉ email không hợp lệ.' });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Mật khẩu phải có ít nhất 8 ký tự.' });
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({
+        error: 'Mật khẩu phải dài 8–72 ký tự và có đủ chữ hoa, chữ thường, chữ số và ký tự đặc biệt.',
+      });
     }
 
     const existing = await User.findOne({ email: cleanEmail });
@@ -126,6 +142,38 @@ exports.login = async (req, res, next) => {
       return res.status(401).json({ error: 'Email hoặc mật khẩu không chính xác.' });
     }
 
+    if (user.lockUntil && user.lockUntil.getTime() > Date.now()) {
+      await logAudit(req, {
+        user,
+        action: 'ACCOUNT_LOCKED',
+        resourceType: 'security',
+        status: 'blocked',
+        details: 'Tài khoản đang bị tạm khóa do nhập sai mật khẩu quá nhiều lần.',
+      });
+      return res.status(429).json({
+        error: 'Tài khoản tạm thời bị khóa trong 5 phút do đăng nhập sai nhiều lần.',
+      });
+    }
+
+    const validPassword = await bcrypt.compare(password, user.passwordHash);
+    if (!validPassword) {
+      user.failedLoginAttempts = (user.failedLoginAttempts || 0) + 1;
+      if (user.failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
+        user.lockUntil = new Date(Date.now() + ACCOUNT_LOCK_DURATION_MS);
+        user.failedLoginAttempts = 0;
+      }
+      await user.save();
+
+      await logAudit(req, {
+        user,
+        action: 'USER_LOGIN_FAILED',
+        resourceType: 'auth',
+        status: 'failure',
+        details: user.lockUntil ? 'Sai mật khẩu (tài khoản bị tạm khóa 5 phút).' : 'Sai mật khẩu.',
+      });
+      return res.status(401).json({ error: 'Email hoặc mật khẩu không chính xác.' });
+    }
+
     if (!user.isActive) {
       await logAudit(req, {
         user,
@@ -137,16 +185,9 @@ exports.login = async (req, res, next) => {
       return res.status(403).json({ error: 'Tài khoản của bạn đã bị vô hiệu hóa.' });
     }
 
-    const validPassword = await bcrypt.compare(password, user.passwordHash);
-    if (!validPassword) {
-      await logAudit(req, {
-        user,
-        action: 'USER_LOGIN_FAILED',
-        resourceType: 'auth',
-        status: 'failure',
-        details: 'Sai mật khẩu.',
-      });
-      return res.status(401).json({ error: 'Email hoặc mật khẩu không chính xác.' });
+    if (user.failedLoginAttempts > 0 || user.lockUntil) {
+      user.failedLoginAttempts = 0;
+      user.lockUntil = null;
     }
 
     // If 2FA is enabled, return temporary token for TOTP verification
@@ -194,7 +235,8 @@ exports.verify2FA = async (req, res, next) => {
       return res.status(401).json({ error: 'Không thể xác thực 2FA cho tài khoản này.' });
     }
 
-    const isValid = authenticator.check(code.trim(), user.twoFactorSecret);
+    const secret = decryptSecret(user.twoFactorSecret);
+    const isValid = authenticator.check(code.trim(), secret);
     if (!isValid) {
       await logAudit(req, {
         user,
@@ -233,6 +275,12 @@ exports.refresh = async (req, res, next) => {
     try {
       payload = verifyRefreshToken(token);
     } catch {
+      await logAudit(req, {
+        action: 'REFRESH_TOKEN_INVALID',
+        resourceType: 'security',
+        status: 'blocked',
+        details: 'Refresh token không hợp lệ hoặc đã hết hạn.',
+      });
       clearRefreshCookie(res);
       return res.status(401).json({ error: 'Refresh token không hợp lệ hoặc đã hết hạn.' });
     }
@@ -246,6 +294,16 @@ exports.refresh = async (req, res, next) => {
     const tokenHash = hashToken(token);
     const exists = user.refreshTokens.some((t) => t.tokenHash === tokenHash);
     if (!exists) {
+      // Refresh Token Reuse Detection: revoke all active sessions for this user
+      user.refreshTokens = [];
+      await user.save();
+      await logAudit(req, {
+        user,
+        action: 'REFRESH_TOKEN_REUSE_DETECTED',
+        resourceType: 'security',
+        status: 'blocked',
+        details: 'Phát hiện sử dụng lại refresh token đã thu hồi -> hủy toàn bộ phiên đăng nhập.',
+      });
       clearRefreshCookie(res);
       return res.status(401).json({ error: 'Refresh token đã bị thu hồi.' });
     }
@@ -261,21 +319,41 @@ exports.refresh = async (req, res, next) => {
 
 exports.logout = async (req, res, next) => {
   try {
+    let targetUser = req.user || null;
     const token = req.cookies?.[REFRESH_COOKIE_NAME];
+
     if (token) {
       const tokenHash = hashToken(token);
+      if (!targetUser) {
+        targetUser = await User.findOne({ 'refreshTokens.tokenHash': tokenHash });
+      }
       await User.updateOne(
         { 'refreshTokens.tokenHash': tokenHash },
         { $pull: { refreshTokens: { tokenHash } } }
       );
     }
+
+    if (!targetUser) {
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+      if (bearer) {
+        try {
+          const payload = verifyAccessToken(bearer);
+          targetUser = await User.findById(payload.sub);
+        } catch {
+          // ignore expired/invalid bearer during logout
+        }
+      }
+    }
+
     clearRefreshCookie(res);
 
-    if (req.user) {
+    if (targetUser) {
       await logAudit(req, {
-        user: req.user,
+        user: targetUser,
         action: 'USER_LOGOUT',
         resourceType: 'auth',
+        resourceId: targetUser._id,
         status: 'success',
         details: 'Đăng xuất và thu hồi refresh token.',
       });
@@ -297,7 +375,7 @@ exports.setup2FA = async (req, res, next) => {
     const otpauthUrl = authenticator.keyuri(req.user.email, 'SecureCloud Drive', secret);
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl);
 
-    req.user.twoFactorTempSecret = secret;
+    req.user.twoFactorTempSecret = encryptSecret(secret);
     await req.user.save();
 
     res.json({
@@ -317,12 +395,20 @@ exports.enable2FA = async (req, res, next) => {
       return res.status(400).json({ error: 'Vui lòng tạo mã QR 2FA trước khi kích hoạt.' });
     }
 
-    const isValid = authenticator.check(code.trim(), req.user.twoFactorTempSecret);
+    const tempSecret = decryptSecret(req.user.twoFactorTempSecret);
+    const isValid = authenticator.check(code.trim(), tempSecret);
     if (!isValid) {
+      await logAudit(req, {
+        user: req.user,
+        action: 'TWO_FACTOR_ENABLE_FAILED',
+        resourceType: 'auth',
+        status: 'failure',
+        details: 'Nhập sai mã OTP khi kích hoạt 2FA.',
+      });
       return res.status(400).json({ error: 'Mã OTP 6 chữ số không chính xác.' });
     }
 
-    req.user.twoFactorSecret = req.user.twoFactorTempSecret;
+    req.user.twoFactorSecret = encryptSecret(tempSecret);
     req.user.twoFactorTempSecret = null;
     req.user.twoFactorEnabled = true;
     await req.user.save();
@@ -350,6 +436,13 @@ exports.disable2FA = async (req, res, next) => {
 
     const ok = await bcrypt.compare(password, req.user.passwordHash);
     if (!ok) {
+      await logAudit(req, {
+        user: req.user,
+        action: 'TWO_FACTOR_DISABLE_FAILED',
+        resourceType: 'auth',
+        status: 'failure',
+        details: 'Nhập sai mật khẩu khi tắt 2FA.',
+      });
       return res.status(401).json({ error: 'Mật khẩu không chính xác.' });
     }
 

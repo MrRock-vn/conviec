@@ -359,9 +359,14 @@ export default function DrivePage() {
                     </td>
                     <td>
                       {file.type === 'file' ? (
-                        <span className="badge badge-green">
-                          <ShieldCheck size={11} /> AES-256-GCM
-                        </span>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="badge badge-green">
+                            <ShieldCheck size={11} /> AES-256-GCM
+                          </span>
+                          <span className="badge badge-blue">
+                            {file.storageLabel || (file.storageProvider === 'gdrive' ? 'Google Drive' : 'Local Vault')}
+                          </span>
+                        </div>
                       ) : (
                         <span className="badge badge-blue">Thư mục</span>
                       )}
